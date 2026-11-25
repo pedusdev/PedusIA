@@ -28,14 +28,20 @@ const Exporter = {
         title: (conv && conv.title) || $("#chat-title").textContent || "PedusGPT",
         messages: Chat.messages
           .filter((m) => !m.failed)
-          .map((m) => ({ role: m.role, content: m.content, file_name: m.file_name, created_at: m.created_at, sources: m.sources })),
+          .map((m) => ({ role: m.role, content: m.content, file_name: Exporter.fileNames(m), created_at: m.created_at, sources: m.sources })),
       };
     }
     const data = await api(`/conversations/${conversationId}/messages`);
     return {
       title: (data.conversation && data.conversation.title) || (conv && conv.title) || "PedusGPT",
-      messages: data.messages || [],
+      messages: (data.messages || []).map((m) => ({ ...m, file_name: Exporter.fileNames(m) })),
     };
+  },
+
+  /** Nombres de todos los adjuntos de un mensaje ("a.png, b.pdf") */
+  fileNames(m) {
+    if (Array.isArray(m.files) && m.files.length) return m.files.map((f) => f && f.file_name).filter(Boolean).join(", ");
+    return m.file_name || "";
   },
 
   roleLabel(role) {

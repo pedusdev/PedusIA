@@ -221,14 +221,58 @@ MODEL_CATALOG: dict[str, dict] = {
         "chain": settings.MODEL_CHAIN_ULTRA,
         "reasoning_effort": "high",
     },
+    # --- Labs: modelos de prueba SOLO para admin y owner (NVIDIA NIM, mucho más potentes) ---
+    "pedus-gpt-3-preview": {
+        "name": "PedusGPT 3 Preview",
+        "tier": "labs",
+        "chain": settings.MODEL_CHAIN_LABS,
+        "reasoning_effort": "high",
+        "admin_only": True,
+    },
+    "pedus-gpt-3-reasoning": {
+        "name": "PedusGPT 3 Reasoning Preview",
+        "tier": "labs",
+        "chain": settings.MODEL_CHAIN_LABS_REASON,
+        "reasoning_effort": "high",
+        "admin_only": True,
+        "deep": True,
+    },
+    "pedus-gpt-3-flash": {
+        "name": "PedusGPT 3 Flash Preview",
+        "tier": "labs",
+        "chain": settings.MODEL_CHAIN_LABS_FLASH,
+        "reasoning_effort": "medium",
+        "admin_only": True,
+    },
 }
 ULTRA_MODEL = "pedus-gpt-2-pro-ultra"
+LABS_MODELS = {key for key, info in MODEL_CATALOG.items() if info.get("admin_only")}
+
+
+def model_allowed(model_key: str, is_admin: bool) -> bool:
+    """¿Puede este usuario usar el modelo? Los Labs son solo para admin y owner."""
+    info = MODEL_CATALOG.get(model_key)
+    if not info:
+        return False
+    if info.get("admin_only"):
+        return is_admin and settings.LABS_ENABLED
+    return True
+
+
+def public_catalog(is_admin: bool = False) -> list[dict]:
+    """Modelos visibles para el usuario (sin los Labs si no es admin)."""
+    return [
+        {"id": key, "name": info["name"], "tier": info["tier"], "labs": bool(info.get("admin_only"))}
+        for key, info in MODEL_CATALOG.items()
+        if model_allowed(key, is_admin)
+    ]
 
 # Modelo con razonamiento de respaldo por nivel (si la cadena elegida no tiene ninguno)
 REASONING_FALLBACK = {
     "basic": "openai/gpt-oss-20b",
     "pro": "openai/gpt-oss-120b",
     "ultra": "openai/gpt-oss-120b",
+    "labs": "openai/gpt-oss-120b",
 }
 
 # Niveles de esfuerzo del modo pensar.
@@ -380,6 +424,14 @@ class GroqError(Exception):
         text = f"{self.code} {self.message}".lower()
         return self.status_code in (400, 422) and any(
             key in text for key in ("reasoning", "property", "parameter", "extra_forbidden", "extra inputs")
+        )
+
+    @property
+    def image_rejected(self) -> bool:
+        """True si el modelo no acepta (o no pudo descargar) las imágenes: se prueba otro con visión."""
+        text = f"{self.code} {self.message}".lower()
+        return self.status_code in (400, 415, 422) and any(
+            key in text for key in ("image", "vision", "multimodal", "multi-modal", "media type", "modality")
         )
 
     @property
@@ -760,98 +812,117 @@ class GroqService:
         wait_limit = settings.GROQ_MAX_WAIT if max_wait is None else max_wait
         last_error: GroqError | None = None
         skipped: set[str] = set()   # modelos que no existen (no vale la pena probarlos con otra clave)
+        # Modelo-clave saturado (429) -> segundos que pidió esperar. Nunca se espera mientras quede
+        # otro modelo u otra clave libre: solo cuando TODOS están saturados se espera una vez al
+        # que antes se libere (y entonces aparece "Servidores ocupados, reintentando...").
+        limited: dict[str, float] = {}
+        rounds: list[list[str]] = [chain]
+        round_index = 0
 
-        for index, model_ref in enumerate(chain):
-            if base_model(model_ref) in skipped:
-                continue
-            is_last = index == len(chain) - 1
-            # ¿El siguiente intento es el mismo modelo con otra clave?
-            same_next = not is_last and base_model(chain[index + 1]) == base_model(model_ref)
-            provider = provider_of(model_ref)
-            tokens = fit_max_tokens(messages, max_tokens or settings.MAX_TOKENS, provider.tpm)
-            payload = _build_payload(
-                model_ref, messages, True, tokens, effort, show_reasoning=show_reasoning, deep=deep
-            )
-            waited = False
-            while True:
-                started = False
-                try:
-                    yield {"type": "model", "id": base_model(model_ref), "provider": provider.name}
-                    async for kind, text in self._stream_single(payload, provider):
-                        started = True
-                        if kind == "reasoning":
-                            yield {"type": "reasoning", "text": text} if show_reasoning else {"type": "alive"}
-                        else:
-                            yield {"type": "content", "text": text}
-                    return
-                except GroqError as error:
-                    if started:
+        while round_index < len(rounds):
+            current = rounds[round_index]
+            for index, model_ref in enumerate(current):
+                if base_model(model_ref) in skipped:
+                    continue
+                is_last = index == len(current) - 1
+                # ¿El siguiente intento es el mismo modelo con otra clave?
+                same_next = not is_last and base_model(current[index + 1]) == base_model(model_ref)
+                provider = provider_of(model_ref)
+                tokens = fit_max_tokens(messages, max_tokens or settings.MAX_TOKENS, provider.tpm)
+                payload = _build_payload(
+                    model_ref, messages, True, tokens, effort, show_reasoning=show_reasoning, deep=deep
+                )
+                while True:
+                    started = False
+                    try:
+                        yield {"type": "model", "id": base_model(model_ref), "provider": provider.name}
+                        async for kind, text in self._stream_single(payload, provider):
+                            started = True
+                            if kind == "reasoning":
+                                yield {"type": "reasoning", "text": text} if show_reasoning else {"type": "alive"}
+                            else:
+                                yield {"type": "content", "text": text}
+                        return
+                    except GroqError as error:
+                        if started:
+                            raise
+                        last_error = error
+                        if error.bad_parameter and any(key in payload for key in EXTRA_KEYS):
+                            for key in EXTRA_KEYS:
+                                payload.pop(key, None)
+                            continue  # reintentar el mismo modelo sin parámetros de razonamiento
+                        if error.too_large and payload["max_tokens"] > 1024:
+                            payload["max_tokens"] = max(1024, payload["max_tokens"] // 2)
+                            continue  # pedir menos tokens de salida
+                        if error.too_large and not is_last:
+                            break  # otro modelo (con más contexto) puede aceptarlo
+                        if error.rate_limited:
+                            seconds = error.retry_after if error.retry_after is not None else (
+                                8.0 if provider.name == "groq" else 3.0
+                            )
+                            # Esta clave/modelo está saturado: probar AL MOMENTO el siguiente
+                            key_pool.penalize(model_ref, seconds)
+                            limited[model_ref] = seconds
+                            logger.warning("%s saturada con %s (429, %.0fs). Probando el siguiente.",
+                                           provider.key_label, base_model(model_ref), seconds)
+                            break
+                        if error.status_code in (401, 402, 403) and same_next:
+                            # Clave inválida, sin saldo o sin acceso a este modelo: otra clave puede tenerlo
+                            key_pool.penalize(model_ref, 600.0 if error.status_code != 403 else 60.0)
+                            logger.warning("%s rechazada (%s). Probando otra clave.", provider.key_label,
+                                           error.status_code)
+                            break
+                        if error.model_unavailable or error.image_rejected:
+                            if error.status_code == 404 or "not found" in error.message.lower() \
+                                    or error.image_rejected:
+                                skipped.add(base_model(model_ref))
+                            logger.warning("Modelo %s no disponible (%s). Probando el siguiente.", model_ref,
+                                           error.message[:200])
+                            break
+                        if error.provider_failure and (not is_last or limited):
+                            if error.status_code in (401, 402):
+                                key_pool.penalize(model_ref, 600.0)
+                            logger.warning(
+                                "%s falló con %s (%s). Probando el siguiente modelo.",
+                                provider.key_label, base_model(model_ref), error.status_code,
+                            )
+                            break
+                        if limited:
+                            break  # quedan modelos saturados a los que esperar: no rendirse aún
                         raise
-                    last_error = error
-                    if error.bad_parameter and any(key in payload for key in EXTRA_KEYS):
-                        for key in EXTRA_KEYS:
-                            payload.pop(key, None)
-                        continue  # reintentar el mismo modelo sin parámetros de razonamiento
-                    if error.too_large and payload["max_tokens"] > 1024:
-                        payload["max_tokens"] = max(1024, payload["max_tokens"] // 2)
-                        continue  # pedir menos tokens de salida
-                    if error.rate_limited:
-                        if same_next:
-                            # Esta clave está saturada: probar al momento la siguiente clave
-                            key_pool.penalize(model_ref, error.retry_after or 30.0)
-                            logger.warning("%s saturada con %s (429). Probando otra clave.", provider.key_label,
-                                           base_model(model_ref))
-                            break
-                        if error.retry_after is None and not is_last:
-                            # Sin indicación de espera (típico de Mistral/NVIDIA): mejor probar el siguiente ya
-                            logger.warning("Modelo %s saturado (429). Probando el siguiente.", model_ref)
-                            break
-                        seconds = error.retry_after if error.retry_after is not None else (
-                            8.0 if provider.name == "groq" else 2.0
+                    except httpx.HTTPError as error:
+                        if started:
+                            raise GroqError(
+                                502, "connection", str(error), "Se cortó la conexión con PedusGPT. Intenta de nuevo."
+                            ) from error
+                        last_error = GroqError(
+                            502, "connection", str(error), "No se pudo conectar con PedusGPT. Intenta de nuevo."
                         )
-                        # Esperar una vez si es poco tiempo (o si no queda otro modelo)
-                        if not waited and (seconds <= wait_limit or (is_last and seconds <= wait_limit * 2)):
-                            waited = True
-                            yield {"type": "waiting", "seconds": round(seconds, 1)}
-                            await asyncio.sleep(seconds + 0.3)
-                            continue
-                        if not is_last:
-                            logger.warning("Modelo %s saturado (429). Probando el siguiente.", model_ref)
-                            break
-                        raise
-                    if error.status_code in (401, 402, 403) and same_next:
-                        # Clave inválida, sin saldo o sin acceso a este modelo: otra clave puede tenerlo
-                        key_pool.penalize(model_ref, 600.0 if error.status_code != 403 else 60.0)
-                        logger.warning("%s rechazada (%s). Probando otra clave.", provider.key_label, error.status_code)
-                        break
-                    if error.model_unavailable:
-                        if error.status_code == 404 or "not found" in error.message.lower():
+                        if isinstance(error, httpx.TimeoutException):
+                            # Modelo en cola (típico de los gigantes de NVIDIA): no insistir con otra clave
                             skipped.add(base_model(model_ref))
-                        logger.warning("Modelo %s no disponible (%s). Probando el siguiente.", model_ref, error.message)
+                            logger.warning("%s tardó demasiado con %s. Probando el siguiente.", provider.label,
+                                           base_model(model_ref))
                         break
-                    if error.provider_failure and not is_last:
-                        if error.status_code in (401, 402):
-                            key_pool.penalize(model_ref, 600.0)
-                        logger.warning(
-                            "%s falló con %s (%s). Probando el siguiente modelo.",
-                            provider.key_label, base_model(model_ref), error.status_code,
-                        )
-                        break
-                    raise
-                except httpx.HTTPError as error:
-                    if started:
-                        raise GroqError(
-                            502, "connection", str(error), "Se cortó la conexión con PedusGPT. Intenta de nuevo."
-                        ) from error
+            round_index += 1
+            # Todos los modelos y claves están saturados: esperar UNA vez al primero que se libere
+            if round_index == 1 and limited:
+                retry = sorted(limited, key=limited.get)
+                seconds = limited[retry[0]]
+                if seconds <= wait_limit:
+                    limited = {}
+                    yield {"type": "waiting", "seconds": round(seconds, 1)}
+                    await asyncio.sleep(seconds + 0.3)
+                    rounds.append([m for m in retry if base_model(m) not in skipped])
+                else:
                     last_error = GroqError(
-                        502, "connection", str(error), "No se pudo conectar con PedusGPT. Intenta de nuevo."
+                        429, "all_busy", "Todos los modelos saturados",
+                        "PedusGPT está muy solicitado ahora mismo. Prueba de nuevo en un minuto.",
+                        retry_after=seconds,
                     )
-                    if isinstance(error, httpx.TimeoutException):
-                        # Modelo en cola (típico de los gigantes de NVIDIA): no insistir con otra clave
-                        skipped.add(base_model(model_ref))
-                        logger.warning("%s tardó demasiado con %s. Probando el siguiente.", provider.label,
-                                       base_model(model_ref))
-                    break
+        if limited and (last_error is None or not last_error.rate_limited):
+            last_error = GroqError(429, "all_busy", "Todos los modelos saturados",
+                                   _friendly_from_status(429))
         raise last_error or GroqError(500, "no_models", "Ningún modelo disponible")
 
     async def stream_chat(

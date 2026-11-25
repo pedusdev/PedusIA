@@ -21,6 +21,9 @@ services:
         value: production
       - key: GROQ_API_KEY
         sync: false
+      # Clave de respaldo de Groq (otra cuenta): se usa al instante si la primera se satura
+      - key: GROQ_API_KEY_2
+        sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY

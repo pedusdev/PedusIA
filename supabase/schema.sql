@@ -80,6 +80,8 @@ alter table public.messages add column if not exists effort text default null;
 alter table public.messages add column if not exists skills jsonb default null;
 -- Fuentes de la búsqueda web usadas en la respuesta
 alter table public.messages add column if not exists sources jsonb default null;
+-- Varios adjuntos por mensaje (imágenes, PDF, texto): [{id, file_url, file_type, file_name, file_size, has_text}]
+alter table public.messages add column if not exists files jsonb default null;
 
 create table if not exists public.uploaded_files (
     id uuid default gen_random_uuid() primary key,

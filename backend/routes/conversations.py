@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from middleware.auth_middleware import CurrentUser, get_current_user
-from services.groq_service import MODEL_CATALOG
+from services.groq_service import model_allowed
 from services.supabase_service import SupabaseError, supabase
 from utils.helpers import APIError, clean_text, utc_now
 
@@ -19,6 +19,8 @@ MESSAGE_FIELDS = "id,conversation_id,role,content,file_url,file_type,file_name,l
 MESSAGE_FIELDS_EXTRA = MESSAGE_FIELDS + ",reasoning,thinking_ms,effort,skills"
 # Con las fuentes de la búsqueda web (columna añadida después)
 MESSAGE_FIELDS_SOURCES = MESSAGE_FIELDS_EXTRA + ",sources"
+# Varios adjuntos por mensaje (columna "files" de schema.sql; si falta se usa la versión anterior)
+MESSAGE_FIELDS_FILES = MESSAGE_FIELDS_SOURCES + ",files"
 
 
 def db_error() -> APIError:
@@ -94,7 +96,7 @@ async def list_conversations(user: CurrentUser = Depends(get_current_user)):
 
 @router.post("/conversations", status_code=201)
 async def create_conversation(body: ConversationCreate, user: CurrentUser = Depends(get_current_user)):
-    model = body.model if body.model in MODEL_CATALOG else "pedus-gpt-2"
+    model = body.model if model_allowed(body.model, user.is_admin) else "pedus-gpt-2"
     data = {
         "user_id": user.id,
         "title": clean_text(body.title, 120) or "Nueva conversación",
@@ -151,7 +153,7 @@ async def list_messages(conversation_id: UUID, user: CurrentUser = Depends(get_c
     rows: list[dict] = []
     last_error: SupabaseError | None = None
     # Base de datos sin las columnas nuevas (schema.sql antiguo): probar con menos columnas
-    for fields in (MESSAGE_FIELDS_SOURCES, MESSAGE_FIELDS_EXTRA, MESSAGE_FIELDS):
+    for fields in (MESSAGE_FIELDS_FILES, MESSAGE_FIELDS_SOURCES, MESSAGE_FIELDS_EXTRA, MESSAGE_FIELDS):
         try:
             rows, _ = await supabase.select("messages", {**params, "select": fields})
             last_error = None
@@ -159,7 +161,7 @@ async def list_messages(conversation_id: UUID, user: CurrentUser = Depends(get_c
         except SupabaseError as error:
             last_error = error
             text = error.message.lower()
-            if not any(key in text for key in ("42703", "pgrst204", "sources", "reasoning", "thinking_ms", "does not exist")):
+            if not any(key in text for key in ("42703", "pgrst204", "files", "sources", "reasoning", "thinking_ms", "does not exist")):
                 break
     if last_error is not None:
         raise db_error() from last_error

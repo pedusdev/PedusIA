@@ -20,7 +20,7 @@ from middleware.auth_middleware import (
     ultramax_usage,
 )
 from middleware.rate_limiter import check_limit, upload_limiter
-from services.groq_service import MODEL_CATALOG
+from services.groq_service import MODEL_CATALOG, model_allowed, public_catalog
 from services.supabase_service import SupabaseError, supabase
 from utils.helpers import (
     EXTENSION_FOR_MIME,
@@ -50,6 +50,11 @@ def serialize_profile(profile: dict) -> dict:
     data["code"] = {**code_usage(profile), "resets_at": next_reset_iso()}
     data["ultramax"] = {**ultramax_usage(profile), "resets_at": next_reset_iso()}
     data["search"] = {**search_usage(profile), "resets_at": next_reset_iso()}
+    # Modelos Labs (de prueba, solo admin y owner): el frontend solo los muestra si vienen aquí
+    is_admin = profile.get("role") in ("admin", "owner")
+    data["labs"] = [m for m in public_catalog(is_admin) if m["labs"]]
+    if not model_allowed(data["default_model"], is_admin):
+        data["default_model"] = "pedus-gpt-2"
     return data
 
 
@@ -97,7 +102,7 @@ async def update_profile(body: ProfileUpdate, user: CurrentUser = Depends(get_cu
     if body.preferred_theme is not None:
         changes["preferred_theme"] = body.preferred_theme
     if body.default_model is not None:
-        if body.default_model not in MODEL_CATALOG:
+        if body.default_model not in MODEL_CATALOG or not model_allowed(body.default_model, user.is_admin):
             raise APIError(400, "invalid_model", "Modelo no válido.")
         changes["default_model"] = body.default_model
 

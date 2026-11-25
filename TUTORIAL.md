@@ -957,6 +957,25 @@ En el **panel de administración 🛡️** pulsa **📥 Sugerencias** (el númer
 
 ---
 
+## 12 sexies. Novedades: varias imágenes, clave de respaldo, Labs y PedusCode v2
+
+**Qué tienes que hacer tú (una sola vez):**
+
+1. **Supabase → SQL Editor:** abre `supabase/schema.sql`, copia TODO, pégalo y pulsa **Run**. Añade la columna `files` para guardar varios adjuntos por mensaje (se puede ejecutar las veces que quieras, no borra nada).
+2. **Clave de respaldo de Groq:** entra en <https://console.groq.com/keys> con **otra cuenta** (por ejemplo, otro correo), crea una clave y en **Render → tu servicio → Environment** añade:
+   - `GROQ_API_KEY_2` = la clave nueva.
+   Pulsa **Save changes**. Cuando la primera clave llegue al límite, PedusGPT pasará a la segunda sin que el usuario note nada. Puedes añadir hasta `GROQ_API_KEY_5`.
+3. **Modelos Labs:** solo necesitan la `NVIDIA_API_KEY` que ya configuraste. Aparecen en el selector de modelos (sección 🧪 LABS) únicamente para admin y owner.
+4. Render instala **Pillow** solo al desplegar (está en `requirements.txt`). En local: `pip install -r requirements.txt`.
+
+**Cómo comprobarlo:**
+
+- Envía un mensaje con 2 o 3 fotos: verás «Mirando las imágenes (3)…» y la respuesta hablará de todas.
+- En local (`python main.py`), abre <http://localhost:8000/api/v1/diagnostico> y busca la línea «Claves de Groq» (en producción esta página está desactivada por seguridad).
+- En PedusCode, elige **UltraMAX** debajo del prompt y pide una web pequeña: verás la búsqueda web, el equipo de agentes con barras de progreso y el revisor final.
+
+---
+
 ## 13. Guía del administrador
 
 ### Los roles

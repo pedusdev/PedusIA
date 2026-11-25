@@ -48,7 +48,7 @@ class SlidingWindowLimiter:
 # Límites generales
 ip_limiter = SlidingWindowLimiter(limit=240, window=60)       # todas las peticiones /api por IP
 chat_limiter = SlidingWindowLimiter(limit=20, window=60)      # mensajes de chat por usuario
-upload_limiter = SlidingWindowLimiter(limit=15, window=60)    # subidas por usuario
+upload_limiter = SlidingWindowLimiter(limit=30, window=60)    # subidas por usuario (varios adjuntos por mensaje)
 title_limiter = SlidingWindowLimiter(limit=20, window=60)
 code_limiter = SlidingWindowLimiter(limit=3, window=60)       # ejecuciones de PedusCode por usuario
 

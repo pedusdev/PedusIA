@@ -673,6 +673,18 @@ def build_search_block(sources: list[dict], queries: list[str]) -> str:
     return "\n\n".join(parts)
 
 
+def compact_block(sources: list[dict], queries: list[str], limit: int) -> str:
+    """Versión corta de los resultados (PedusCode: cabe en el límite de tokens de cada agente)."""
+    if not sources or limit < 300:
+        return ""
+    per_source = max(160, (limit - 200) // len(sources))
+    lines = [f"Búsqueda web ({_today_text()}) — consultas: " + ", ".join(f"«{q}»" for q in queries)]
+    for index, source in enumerate(sources, 1):
+        snippet = _neutralize(source.get("snippet") or "")[:per_source]
+        lines.append(f"[{index}] {_neutralize(source['title'])} — {source['url']}\n{snippet}")
+    return "\n\n".join(lines)[:limit]
+
+
 def public_sources(sources: list[dict]) -> list[dict]:
     """Datos de las fuentes que se envían al navegador y se guardan con el mensaje."""
     return [

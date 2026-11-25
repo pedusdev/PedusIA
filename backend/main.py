@@ -28,6 +28,7 @@ from middleware.rate_limiter import ip_limiter
 from routes import auth, chat, code, conversations, feedback, files, skills, users
 from services.groq_service import groq_service, model_name, provider_of
 from services.supabase_service import SupabaseError, supabase
+from services import vision_service
 from utils.helpers import APIError
 
 logging.basicConfig(
@@ -49,6 +50,7 @@ async def lifespan(_app: FastAPI):
     yield
     await supabase.close()
     await groq_service.close()
+    await vision_service.close()
 
 
 app = FastAPI(
@@ -379,6 +381,8 @@ async def _diag_groq_request() -> dict:
         "PedusGPT 2 PRO ULTRA": settings.MODEL_CHAIN_ULTRA,
         "Títulos": settings.MODEL_CHAIN_TITLE,
         "Pensar Ultra/UltraMAX": settings.MODEL_CHAIN_DEEP,
+        "Visión (imágenes)": settings.MODEL_CHAIN_VISION,
+        "Labs: PedusGPT 3 Preview (admin)": settings.MODEL_CHAIN_LABS,
     }
     models = {}
     for name, chain in chains.items():
@@ -386,8 +390,10 @@ async def _diag_groq_request() -> dict:
         models[name] = (
             f"usará {provider_of(first).label} {model_name(first)}" if first else f"⚠️ ninguno disponible de {chain}"
         )
-    if settings.GROQ_VISION_MODEL:
-        models["Visión"] = "OK" if settings.GROQ_VISION_MODEL in available else f"⚠️ {settings.GROQ_VISION_MODEL} no disponible"
+    models["Claves de Groq"] = (
+        f"{len(settings.GROQ_API_KEYS)} configuradas (si una se satura se usa otra al momento)"
+        if len(settings.GROQ_API_KEYS) > 1 else "1 configurada (añade GROQ_API_KEY_2 para aguantar más carga)"
+    )
     return {"ok": True, "detalle": "Groq OK (la API key funciona).", "modelos": models}
 
 

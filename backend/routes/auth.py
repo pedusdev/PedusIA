@@ -20,7 +20,7 @@ from config import settings
 from middleware.auth_middleware import CurrentUser, get_current_user
 from middleware.rate_limiter import SlidingWindowLimiter
 from routes.users import serialize_profile
-from services.groq_service import EFFORTS, MODEL_CATALOG
+from services.groq_service import EFFORTS, public_catalog
 from services.search_service import search_enabled
 from services.supabase_service import supabase
 from utils.helpers import APIError, clean_text
@@ -76,10 +76,10 @@ async def public_config():
         "google_enabled": await google_enabled(),
         "feedback_daily_limit": settings.FEEDBACK_DAILY_LIMIT,
         "max_upload_mb": settings.MAX_UPLOAD_BYTES // (1024 * 1024),
-        "vision_enabled": bool(settings.GROQ_VISION_MODEL),
-        "models": [
-            {"id": key, "name": info["name"], "tier": info["tier"]} for key, info in MODEL_CATALOG.items()
-        ],
+        "vision_enabled": settings.VISION_ENABLED and bool(settings.MODEL_CHAIN_VISION),
+        "max_attachments": settings.MAX_ATTACHMENTS,
+        # Solo los modelos públicos: los Labs (admin/owner) llegan en el perfil
+        "models": public_catalog(False),
         "configured": not settings.missing_required(),
     }
 

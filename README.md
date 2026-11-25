@@ -157,6 +157,12 @@ El plan gratuito de Render apaga el servicio tras 15 min sin tráfico. Para evit
 | `SKILL_CONTEXT_CHARS` | — | Caracteres de skills por respuesta (12000) |
 | `GITHUB_TOKEN` | — | Opcional: más peticiones al importar skills de GitHub |
 | `GROQ_API_KEY_2…_5` / `GROQ_API_KEYS` | — | Claves extra de Groq (rotación automática). Igual para `MISTRAL_`, `NVIDIA_`, `LANGSEARCH_`, `TAVILY_`, `EXA_` |
+| `GROQ_API_KEY_2` | — | **Clave de respaldo de Groq.** Si la primera llega al límite (429) se usa la segunda al instante; el aviso de «servidores ocupados» solo aparece si TODAS las claves y modelos están saturados |
+| `MAX_ATTACHMENTS` | — | Archivos por mensaje (5, máx. 10) |
+| `VISION_ENABLED` / `VISION_MAX_IMAGES` / `VISION_HISTORY_MESSAGES` / `VISION_MAX_SIDE` | — | Visión: activada (true), imágenes que ve la IA por respuesta (5), mensajes hacia atrás en los que busca imágenes (4) y lado máximo al reducirlas (1568 px) |
+| `MODEL_CHAIN_VISION` / `MODEL_CHAIN_VISION_DEEP` | — | Cadenas de modelos con visión (normal y para Ultra/UltraMAX/Labs). Mejor sin definir |
+| `LABS_ENABLED` / `MODEL_CHAIN_LABS` / `MODEL_CHAIN_LABS_REASON` / `MODEL_CHAIN_LABS_FLASH` | — | Modelos Labs solo para admin/owner (true) y sus cadenas. Mejor sin definir |
+| `PEDUSCODE_WEB_SEARCH` | — | PedusCode puede buscar documentación en internet (true) |
 | `NVIDIA_API_KEY` | — | Clave de NVIDIA NIM (`nvapi-…`) para PRO ULTRA y Ultra/UltraMAX |
 | `NVIDIA_TIMEOUT` / `NVIDIA_TPM_LIMIT` / `NVIDIA_BASE_URL` | — | Espera máxima por modelo (60 s), tokens para calcular la respuesta (60000) y endpoint |
 | `MISTRAL_API_KEY` | — | Clave de Mistral (respaldo). Vacía = se salta |
@@ -298,6 +304,54 @@ Cualquier texto que no empiece por `/` es una **tarea** para el equipo de IAs.
 - Si el organizador falla o rechaza la tarea, **no se gasta** la ejecución del día.
 
 > En el plan gratuito de Groq cada modelo admite unos 8.000 tokens por minuto, así que una ejecución suele tardar **1–3 minutos**. Con el plan Developer sube `GROQ_TPM_LIMIT` y será mucho más rápido.
+
+---
+
+### PedusCode v2: niveles de esfuerzo, búsqueda web y revisor
+
+Debajo del prompt hay un selector de **esfuerzo** (también con `Shift + Tab` o `/esfuerzo alto`) y un botón **🌐 Web** (`/web on|off`). Ambos se recuerdan en el navegador.
+
+| Nivel | Agentes | Modelos | Extra |
+|---|---|---|---|
+| **Bajo** | 3 | Rápidos (gpt-oss-20b…) | Lo más rápido |
+| **Medio** | 6 | Normales | Equilibrado (por defecto) |
+| **Alto** | 9 | Normales con más razonamiento | Más detalle |
+| **Ultra** | 9 | Potentes (Kimi, Mistral Large, GLM, MiniMax en NVIDIA) | Razonamiento alto |
+| **UltraMAX** | 8 | Potentes | **+ revisor final** que comprueba que todo encaja y corrige los archivos |
+
+- Con **🌐 Web**, antes de planificar se busca documentación actual (APIs, versiones) y se comparte con el organizador y los agentes; las fuentes aparecen enlazadas en la terminal.
+- Sin claves de NVIDIA/Mistral, Ultra y UltraMAX usan los modelos normales automáticamente.
+- Si una ejecución termina sin archivos (o por tiempo), **no se gasta** del cupo diario.
+
+| Comando nuevo | Alias | Qué hace |
+|---|---|---|
+| `/esfuerzo [nivel]` | `/effort`, `/e` | Cambiar el nivel (sin nivel abre un menú) |
+| `/web [on/off]` | `/internet` | Activar o desactivar la búsqueda de documentación |
+
+---
+
+## 🖼️ Varias imágenes por mensaje
+
+- Se pueden adjuntar hasta **5 archivos** por mensaje (imágenes, PDF o texto): botón 📎, arrastrar, o pegar con `Ctrl + V`.
+- El servidor **descarga, gira (EXIF) y reduce** cada imagen y la envía en base64, así la IA la ve siempre (antes, a veces el proveedor no podía abrir la URL).
+- Se prueban varios modelos con visión (Qwen en Groq → Nemotron VL → Kimi en NVIDIA → Mistral). Si ninguno responde, la IA lo dice claramente en vez de inventar.
+- La IA sigue viendo las imágenes de los últimos mensajes, así que puedes preguntar por una foto enviada antes.
+- En el chat, las imágenes se muestran en cuadrícula y se abren en un visor a pantalla completa (flechas ← →).
+- Requiere **Pillow** (ya está en `requirements.txt`) y la columna `files` de `messages`: **vuelve a ejecutar `supabase/schema.sql`**. Sin ella, se guarda solo el primer adjunto.
+
+---
+
+## 🧪 Modelos Labs (solo admin y owner)
+
+Categoría de prueba en el selector de modelos, visible solo para administradores. Usan los modelos más potentes de NVIDIA (con respaldo en Mistral y Groq):
+
+| Modelo | Primer modelo de la cadena | Ideal para |
+|---|---|---|
+| 🧪 **PedusGPT 3 Preview** | Kimi K3.1 Pro | Lo más potente, ve imágenes |
+| 🔬 **PedusGPT 3 Reasoning** | Nemotron 3 Ultra | Razonamiento profundo |
+| ✨ **PedusGPT 3 Flash** | MiniMax M3.1 Flash | Rapidez con gran calidad |
+
+Necesitan `NVIDIA_API_KEY`. Si un usuario normal intenta usarlos, el servidor responde `403 labs_only`.
 
 ---
 

@@ -11,6 +11,10 @@ elija las que encajan con el mensaje (eventos "skills").
 Búsqueda web automática: si el mensaje necesita datos actuales, se busca en internet
 (Tavily / Exa) y la respuesta cita las fuentes (eventos "search", "sources",
 "search_limit" y "search_failed"). Límite diario para todos salvo el owner.
+Imágenes: hasta MAX_ATTACHMENTS adjuntos por mensaje. Las imágenes de los últimos
+mensajes se descargan en el servidor y se envían en base64 a una cadena de modelos con
+visión (Groq → NVIDIA → Mistral), así la IA puede verlas siempre (evento "vision").
+Modelos Labs: modelos de prueba solo para admin y owner (NVIDIA NIM).
 """
 import asyncio
 import logging
@@ -37,7 +41,15 @@ from middleware.rate_limiter import (
     title_limiter,
 )
 from routes.conversations import get_owned_conversation, touch_conversation
-from services.groq_service import EFFORTS, MODEL_CATALOG, ULTRA_MODEL, GroqError, groq_service, reasoning_chain
+from services.groq_service import (
+    EFFORTS,
+    MODEL_CATALOG,
+    ULTRA_MODEL,
+    GroqError,
+    groq_service,
+    model_allowed,
+    reasoning_chain,
+)
 from services.skills_service import (
     build_skills_block,
     bump_uses,
@@ -45,7 +57,7 @@ from services.skills_service import (
     load_skills_content,
     route_skills,
 )
-from services import search_service
+from services import search_service, vision_service
 from services.supabase_service import SupabaseError, supabase
 from utils.helpers import IMAGE_TYPES, APIError, clean_text, sse, truncate_words
 from utils.system_prompts import (
@@ -60,7 +72,8 @@ from utils.system_prompts import (
 logger = logging.getLogger("pedusia.chat")
 router = APIRouter(tags=["chat"])
 
-HISTORY_FIELDS = "id,role,content,file_url,file_type,file_name,file_text,created_at"
+HISTORY_FIELDS_BASE = "id,role,content,file_url,file_type,file_name,file_text,created_at"
+HISTORY_FIELDS = HISTORY_FIELDS_BASE + ",files"
 MAX_SAVED_REASONING = 40000
 
 EffortName = Literal["low", "medium", "high", "ultra", "ultramax"]
@@ -70,7 +83,10 @@ class ChatRequest(BaseModel):
     conversation_id: UUID
     message: str = Field("", max_length=settings.MAX_MESSAGE_CHARS)
     model: str = "pedus-gpt-2"
-    files: list[UUID] = Field(default_factory=list, max_length=1)
+    # Adjuntos ya subidos con /files/upload (varias imágenes, PDF o texto a la vez)
+    files: list[UUID] = Field(default_factory=list, max_length=settings.MAX_ATTACHMENTS)
+    # Compatibilidad con la versión anterior (un solo adjunto; p. ej. una pestaña sin recargar)
+    file_id: Optional[UUID] = None
     regenerate: bool = False
     # Modo pensar: mostrar el razonamiento y usar el nivel de esfuerzo elegido
     think: bool = False
@@ -93,64 +109,129 @@ class TitleRequest(BaseModel):
 
 async def load_history(conversation_id: str) -> list[dict]:
     """Últimos N mensajes de la conversación en orden cronológico."""
-    rows, _ = await supabase.select(
-        "messages",
-        {
-            "conversation_id": f"eq.{conversation_id}",
-            "role": "neq.system",
-            "select": HISTORY_FIELDS,
-            "order": "created_at.desc",
-            "limit": settings.HISTORY_LIMIT,
-        },
-    )
+    params = {
+        "conversation_id": f"eq.{conversation_id}",
+        "role": "neq.system",
+        "order": "created_at.desc",
+        "limit": settings.HISTORY_LIMIT,
+    }
+    try:
+        rows, _ = await supabase.select("messages", {**params, "select": HISTORY_FIELDS})
+    except SupabaseError as error:
+        # Base de datos sin la columna "files" (schema.sql antiguo): leer sin ella
+        text = error.message.lower()
+        if not any(key in text for key in ("files", "42703", "pgrst204", "does not exist")):
+            raise
+        rows, _ = await supabase.select("messages", {**params, "select": HISTORY_FIELDS_BASE})
     return list(reversed(rows))
 
 
-def message_to_model_content(message: dict, include_image: bool):
-    """Convierte un mensaje guardado en el contenido que entiende el modelo."""
+def message_files(message: dict) -> list[dict]:
+    """Adjuntos de un mensaje: la lista nueva ("files") o el adjunto único de versiones anteriores."""
+    files = message.get("files")
+    if isinstance(files, list) and files:
+        return [f for f in files if isinstance(f, dict) and f.get("file_name")]
+    if message.get("file_name"):
+        return [{
+            "file_url": message.get("file_url"),
+            "file_type": message.get("file_type"),
+            "file_name": message.get("file_name"),
+            "has_text": bool(message.get("file_text")),
+        }]
+    return []
+
+
+def is_image(file: dict) -> bool:
+    return (file.get("file_type") or "") in IMAGE_TYPES
+
+
+def collect_images(history: list[dict]) -> list[dict]:
+    """
+    Imágenes que se enviarán a la IA: las de los últimos VISION_HISTORY_MESSAGES mensajes
+    del usuario (las más recientes primero), como mucho VISION_MAX_IMAGES.
+    Así se puede seguir preguntando por una foto enviada unos mensajes antes.
+    """
+    if not settings.VISION_ENABLED or not settings.MODEL_CHAIN_VISION:
+        return []
+    found: list[dict] = []
+    user_messages = [m for m in history if m.get("role") == "user"][-settings.VISION_HISTORY_MESSAGES:]
+    for message in reversed(user_messages):
+        for file in message_files(message):
+            if is_image(file) and file.get("file_url") and len(found) < settings.VISION_MAX_IMAGES:
+                found.append({"message_id": message["id"], "file_url": file["file_url"],
+                              "file_type": file["file_type"], "file_name": file["file_name"]})
+    return found
+
+
+def message_to_model_content(message: dict, images: list[str] | None, vision_down: bool = False):
+    """
+    Convierte un mensaje guardado en el contenido que entiende el modelo.
+    `images`: data URLs de las imágenes de este mensaje que el modelo PUEDE ver.
+    `vision_down`: ningún modelo con visión respondió (se avisa al modelo para que lo diga claro).
+    """
     text = message.get("content") or ""
-    name = message.get("file_name")
-    file_type = message.get("file_type") or ""
-    if name:
-        if message.get("file_text"):
-            snippet = message["file_text"][: settings.MAX_FILE_CONTEXT_CHARS]
-            text += f"\n\n[Archivo adjunto: {name}]\n<<<CONTENIDO DEL ARCHIVO\n{snippet}\nFIN DEL ARCHIVO>>>"
-        elif file_type in IMAGE_TYPES and not include_image:
-            text += f"\n\n[El usuario adjuntó una imagen llamada «{name}», pero no puedes verla en este contexto.]"
-        elif file_type not in IMAGE_TYPES:
-            text += f"\n\n[Archivo adjunto: {name} — no se pudo extraer texto.]"
+    files = message_files(message)
+    text_files = [f for f in files if not is_image(f)]
+    image_files = [f for f in files if is_image(f)]
+
+    if message.get("file_text") and text_files:
+        names = ", ".join(f["file_name"] for f in text_files)
+        limit = settings.MAX_FILE_CONTEXT_CHARS * max(1, min(len(text_files), 3))
+        snippet = message["file_text"][:limit]
+        text += f"\n\n[Archivo(s) adjunto(s): {names}]\n<<<CONTENIDO DEL ARCHIVO\n{snippet}\nFIN DEL ARCHIVO>>>"
+    for file in text_files:
+        if not message.get("file_text") or file.get("has_text") is False:
+            text += f"\n\n[Archivo adjunto: {file['file_name']} — no se pudo extraer texto.]"
+
+    seen = len(images or [])
+    if image_files:
+        names = ", ".join(f"«{f['file_name']}»" for f in image_files)
+        if seen:
+            plural = "imagen" if seen == 1 else f"{seen} imágenes"
+            text += f"\n\n[El usuario adjuntó {plural} ({names}). Las tienes justo aquí: míralas con atención.]"
+        elif vision_down:
+            text += (f"\n\n[El usuario adjuntó imagen(es) ({names}), pero ahora mismo no se han podido abrir. "
+                     "Díselo con naturalidad y pídele que vuelva a intentarlo en un momento. No inventes su contenido.]")
+        else:
+            text += (f"\n\n[En este mensaje anterior el usuario adjuntó imagen(es) ({names}) que ya no están en "
+                     "tu contexto. Si te pregunta por ellas, pídele que las vuelva a enviar.]")
     if not text.strip():
         text = "Echa un vistazo al archivo adjunto y dime qué ves."
-    if include_image and message.get("file_url"):
-        return [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": message["file_url"]}},
-        ]
+    if images:
+        return [{"type": "text", "text": text}, *({"type": "image_url", "image_url": {"url": url}} for url in images)]
     return text
 
 
+VISION_NOTE = (
+    "IMÁGENES: en esta conversación hay {n} imagen(es) adjunta(s) que PUEDES VER (van incluidas en los "
+    "mensajes del usuario). Analízalas con detalle: describe lo relevante, lee el texto que aparezca "
+    "(ejercicios, apuntes, capturas) y responde a lo que pide el usuario. Nunca digas que no puedes ver "
+    "imágenes. Si una imagen está borrosa o cortada, dilo y explica qué parte no se distingue."
+)
+
+
 def build_groq_messages(
-    profile: dict, history: list[dict], model_key: str, with_image: bool, skills_block: str = "",
-    search_block: str = "",
+    profile: dict, history: list[dict], model_key: str, images: dict[str, list[str]] | None = None,
+    skills_block: str = "", search_block: str = "", vision_down: bool = False,
 ) -> list[dict]:
     """
-    [system_prompt (+ skills), ...historial, (resultados de búsqueda)] con la imagen incluida
-    solo en el último mensaje si procede.
+    [system_prompt (+ skills), ...historial, (resultados de búsqueda)].
+    `images`: {message_id: [data_url...]} con las imágenes que se incluyen (vacío = solo texto).
     """
+    images = images or {}
     is_new = not any(m["role"] == "assistant" for m in history)
     system = build_system_prompt(profile, MODEL_CATALOG[model_key]["name"], is_new)
     if skills_block:
         system += "\n\n" + skills_block
+    total_images = sum(len(v) for v in images.values())
+    if total_images:
+        system += "\n\n" + VISION_NOTE.format(n=total_images)
     messages = [{"role": "system", "content": system}]
     last_index = len(history) - 1
     for index, message in enumerate(history):
-        include_image = (
-            with_image
-            and index == last_index
-            and message["role"] == "user"
-            and (message.get("file_type") or "") in IMAGE_TYPES
-        )
-        messages.append({"role": message["role"], "content": message_to_model_content(message, include_image)})
+        own = images.get(message.get("id")) if message["role"] == "user" else None
+        down = vision_down and index == last_index
+        messages.append({"role": message["role"], "content": message_to_model_content(message, own, down)})
     if search_block:
         # Al final, junto a la pregunta, para que el modelo le preste más atención
         messages.append({"role": "system", "content": search_block})
@@ -170,20 +251,48 @@ def recent_context(history: list[dict], limit: int = 4) -> str:
 # Generadores de respuesta
 # --------------------------------------------------------------------------
 
+def chains_for(model_key: str, effort_key: str | None) -> dict:
+    """
+    Cadenas de modelos de una respuesta:
+      text   -> cadena normal (o la de razonamiento/profunda según el esfuerzo)
+      vision -> modelos con visión (los más potentes para Ultra, UltraMAX y Labs)
+      deep   -> cadena de UltraMAX (borrador y respuesta final)
+    """
+    info = MODEL_CATALOG[model_key]
+    cfg = EFFORTS.get(effort_key) if effort_key else None
+    labs = info["tier"] == "labs"
+    if labs:
+        text = info["chain"]  # los Labs ya son lo más potente: siempre su propia cadena
+    elif cfg:
+        text = settings.MODEL_CHAIN_DEEP if cfg["deep"] else reasoning_chain(info["chain"], info["tier"])
+    else:
+        text = info["chain"]
+    strong = labs or bool(cfg and cfg["deep"])
+    return {
+        "text": text,
+        "vision": settings.MODEL_CHAIN_VISION_DEEP if strong else settings.MODEL_CHAIN_VISION,
+        "deep": info["chain"] if labs else settings.MODEL_CHAIN_DEEP,
+    }
+
+
 async def single_pass(
     text_messages: list[dict],
     vision_messages: list[dict] | None,
     model_key: str,
     effort_key: str | None,
+    on_vision_fail=None,
 ) -> AsyncIterator[dict]:
-    """Una sola llamada (con visión primero si hay imagen). Emite eventos de groq_service."""
+    """Una sola llamada (con la cadena de visión primero si hay imágenes). Emite eventos de groq_service."""
     info = MODEL_CATALOG[model_key]
     cfg = EFFORTS.get(effort_key) if effort_key else None
+    chains = chains_for(model_key, effort_key)
+    model_deep = bool(info.get("deep"))
     if cfg:
-        chain = settings.MODEL_CHAIN_DEEP if cfg["deep"] else reasoning_chain(info["chain"], info["tier"])
-        level, tokens, show, deep = cfg["level"], cfg["tokens"], True, cfg["deep"]
+        level, tokens, show, deep = cfg["level"], cfg["tokens"], True, cfg["deep"] or model_deep
     else:
-        chain, level, tokens, show, deep = info["chain"], info.get("reasoning_effort"), settings.MAX_TOKENS, False, False
+        level, tokens, show, deep = info.get("reasoning_effort"), settings.MAX_TOKENS, False, model_deep
+    if info["tier"] == "labs" and not cfg:
+        tokens = max(settings.MAX_TOKENS, 8192)
 
     def with_addendum(messages: list[dict]) -> list[dict]:
         if effort_key == "ultra":
@@ -194,8 +303,8 @@ async def single_pass(
         emitted = False
         try:
             async for event in groq_service.stream_events(
-                with_addendum(vision_messages), [settings.GROQ_VISION_MODEL],
-                effort=level if cfg else None, show_reasoning=show, max_tokens=tokens, deep=deep,
+                with_addendum(vision_messages), chains["vision"],
+                effort=level, show_reasoning=show, max_tokens=tokens, deep=deep,
             ):
                 if event["type"] in ("content", "reasoning"):
                     emitted = True
@@ -204,9 +313,12 @@ async def single_pass(
         except GroqError as error:
             if emitted:
                 raise
-            logger.warning("Visión no disponible (%s). Usando solo texto.", error.message)
+            logger.warning("Ningún modelo con visión disponible (%s). Usando solo texto.", error.message)
+            if on_vision_fail is not None:
+                text_messages = on_vision_fail()
+            yield {"type": "vision_failed"}
     async for event in groq_service.stream_events(
-        with_addendum(text_messages), chain, effort=level, show_reasoning=show, max_tokens=tokens, deep=deep
+        with_addendum(text_messages), chains["text"], effort=level, show_reasoning=show, max_tokens=tokens, deep=deep
     ):
         yield event
 
@@ -215,15 +327,18 @@ async def ultramax_pass(
     text_messages: list[dict],
     vision_messages: list[dict] | None,
     history: list[dict],
+    model_key: str = "pedus-gpt-2",
+    on_vision_fail=None,
 ) -> AsyncIterator[dict]:
     """
     UltraMAX en tres fases. El borrador y la revisión se muestran dentro del bloque
     de pensamiento (como razonamiento); solo la fase final es la respuesta.
     """
     cfg = EFFORTS["ultramax"]
+    chains = chains_for(model_key, "ultramax")
     last_user = clean_text(history[-1].get("content") if history else "", 6000) or "(archivo adjunto)"
 
-    # Fase 1: borrador (con la imagen si la hay)
+    # Fase 1: borrador (con las imágenes si las hay)
     yield {"type": "phase", "phase": "draft"}
     draft_parts: list[str] = []
 
@@ -236,9 +351,12 @@ async def ultramax_pass(
 
     sources = []
     if vision_messages:
-        sources.append((vision_messages, [settings.GROQ_VISION_MODEL]))
-    sources.append((text_messages, settings.MODEL_CHAIN_DEEP))
+        sources.append((vision_messages, chains["vision"]))
+    sources.append((text_messages, chains["deep"]))
     for index, (messages, chain) in enumerate(sources):
+        if index and vision_messages and on_vision_fail is not None:
+            messages = on_vision_fail()
+            text_messages = messages
         try:
             async for event in draft_stream(messages, chain):
                 if event["type"] == "content":
@@ -251,6 +369,7 @@ async def ultramax_pass(
             if draft_parts or index == len(sources) - 1:
                 raise
             logger.warning("Visión no disponible en UltraMAX (%s). Usando solo texto.", error.message)
+            yield {"type": "vision_failed"}
     draft = "".join(draft_parts).strip()
 
     # Fase 2: revisión crítica con otro modelo (si falla, se sigue sin revisión)
@@ -278,21 +397,59 @@ async def ultramax_pass(
         logger.warning("Revisión de UltraMAX no disponible: %s", error.message)
     review = "".join(review_parts).strip() or "(sin revisión disponible: repasa tú mismo el borrador)"
 
-    # Fase 3: respuesta final
+    # Fase 3: respuesta final (con las imágenes si un modelo con visión pudo verlas)
     yield {"type": "phase", "phase": "final"}
-    final_messages = [
-        *text_messages,
-        {"role": "system", "content": ULTRAMAX_FINAL.format(draft=draft[:12000] or "(vacío)", review=review[:6000])},
-    ]
-    async for event in groq_service.stream_events(
-        final_messages, settings.MODEL_CHAIN_DEEP, effort="medium", show_reasoning=True, max_tokens=cfg["tokens"],
-    ):
-        yield event
+    final_note = {"role": "system", "content": ULTRAMAX_FINAL.format(draft=draft[:12000] or "(vacío)",
+                                                                      review=review[:6000])}
+    final_sources = []
+    if vision_messages:
+        final_sources.append(([*vision_messages, final_note], chains["vision"]))
+    final_sources.append(([*text_messages, final_note], chains["deep"]))
+    for index, (messages, chain) in enumerate(final_sources):
+        emitted = False
+        try:
+            async for event in groq_service.stream_events(
+                messages, chain, effort="medium", show_reasoning=True, max_tokens=cfg["tokens"],
+            ):
+                if event["type"] in ("content", "reasoning"):
+                    emitted = True
+                yield event
+            return
+        except GroqError:
+            if emitted or index == len(final_sources) - 1:
+                raise
 
 
 # --------------------------------------------------------------------------
 # Guardado
 # --------------------------------------------------------------------------
+
+def combined_file_text(rows: list[dict]) -> str | None:
+    """Texto extraído de todos los adjuntos (PDF/TXT), cada uno con su nombre."""
+    parts = [
+        (row["file_name"], row.get("extracted_text") or "")
+        for row in rows if row.get("extracted_text")
+    ]
+    if not parts:
+        return None
+    if len(parts) == 1 and len(rows) == 1:
+        return parts[0][1]
+    per_file = max(2000, settings.MAX_FILE_CONTEXT_CHARS * 2 // len(parts))
+    return "\n\n".join(f"### {name}\n{content[:per_file]}" for name, content in parts)
+
+
+async def insert_user_message(message: dict) -> str:
+    """Guarda el mensaje del usuario. Sin la columna "files" (schema.sql antiguo) guarda solo el primer adjunto."""
+    try:
+        saved = await supabase.insert("messages", message)
+    except SupabaseError as error:
+        text = error.message.lower()
+        if "files" not in message or not any(k in text for k in ("files", "pgrst204", "42703", "does not exist")):
+            raise
+        logger.warning("La tabla messages no tiene la columna files: ejecuta schema.sql para guardar varios adjuntos.")
+        saved = await supabase.insert("messages", {k: v for k, v in message.items() if k != "files"})
+    return saved[0]["id"]
+
 
 async def insert_assistant(row: dict, extra: dict) -> str | None:
     """Guarda la respuesta. Si la base de datos aún no tiene las columnas nuevas, guarda lo básico."""
@@ -326,6 +483,9 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
     check_limit(chat_limiter, user.id)
     if body.model not in MODEL_CATALOG:
         raise APIError(400, "invalid_model", "Modelo no válido.")
+    if not model_allowed(body.model, user.is_admin):
+        # Modelos Labs: solo admin y owner
+        raise APIError(403, "labs_only", "Este modelo de prueba solo está disponible para administradores.")
 
     conversation_id = str(body.conversation_id)
     await get_owned_conversation(conversation_id, user.id)
@@ -337,20 +497,24 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
         raise APIError(403, "needs_max", "Los esfuerzos Ultra y UltraMAX son exclusivos del Plan MAX.")
     multipass = bool(effort_key and EFFORTS[effort_key]["multipass"])
 
-    # Archivo adjunto (debe pertenecer al usuario)
-    file_row = None
+    # Archivos adjuntos (deben pertenecer al usuario; se respeta el orden en que se adjuntaron)
+    file_rows: list[dict] = []
     if not body.regenerate:
-        if body.files:
+        requested = list(body.files) or ([body.file_id] if body.file_id else [])
+        if requested:
+            wanted = list(dict.fromkeys(str(file_id) for file_id in requested))
             try:
-                file_row = await supabase.select_one(
+                rows, _ = await supabase.select(
                     "uploaded_files",
-                    {"id": f"eq.{body.files[0]}", "user_id": f"eq.{user.id}", "select": "*"},
+                    {"id": f"in.({','.join(wanted)})", "user_id": f"eq.{user.id}", "select": "*"},
                 )
             except SupabaseError as error:
                 raise APIError(503, "db_unavailable", "Error al cargar datos. Recarga la página.") from error
-            if not file_row:
+            by_id = {str(row["id"]): row for row in rows}
+            file_rows = [by_id[file_id] for file_id in wanted if file_id in by_id]
+            if len(file_rows) != len(wanted):
                 raise APIError(404, "file_not_found", "No se encontró el archivo adjunto.")
-        if not text and not file_row:
+        if not text and not file_rows:
             raise APIError(400, "empty_message", "Escribe un mensaje.")
 
     # 1-2. Permisos del modelo, límite diario de ULTRA y de UltraMAX
@@ -389,19 +553,30 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
                 "role": "user",
                 "content": text,
             }
-            if file_row:
-                new_message.update(
-                    {
-                        "file_url": file_row["file_url"],
-                        "file_type": file_row["file_type"],
-                        "file_name": file_row["file_name"],
-                        "file_text": file_row.get("extracted_text"),
-                    }
-                )
-            saved = await supabase.insert("messages", new_message)
-            user_message_id = saved[0]["id"]
-            if file_row:
-                await supabase.update("uploaded_files", {"id": f"eq.{file_row['id']}"}, {"message_id": user_message_id})
+            if file_rows:
+                first = file_rows[0]
+                # Columnas de siempre (primer adjunto) + lista completa en "files"
+                new_message.update({
+                    "file_url": first["file_url"],
+                    "file_type": first["file_type"],
+                    "file_name": first["file_name"],
+                    "file_text": combined_file_text(file_rows),
+                    "files": [
+                        {
+                            "id": str(row["id"]),
+                            "file_url": row["file_url"],
+                            "file_type": row["file_type"],
+                            "file_name": row["file_name"],
+                            "file_size": row.get("file_size"),
+                            "has_text": bool(row.get("extracted_text")),
+                        }
+                        for row in file_rows
+                    ],
+                })
+            user_message_id = await insert_user_message(new_message)
+            if file_rows:
+                ids = ",".join(str(row["id"]) for row in file_rows)
+                await supabase.update("uploaded_files", {"id": f"in.({ids})"}, {"message_id": user_message_id})
             history = await load_history(conversation_id)
     except APIError:
         await refund_all()
@@ -416,7 +591,8 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
     manual_ids = [str(i) for i in body.skill_ids if str(i) in catalog_ids]
 
     last = history[-1] if history else {}
-    wants_vision = bool(settings.GROQ_VISION_MODEL) and (last.get("file_type") or "") in IMAGE_TYPES
+    # Imágenes de los últimos mensajes que la IA debe poder ver
+    vision_images = collect_images(history)
 
     async def event_stream():
         parts: list[str] = []
@@ -517,19 +693,31 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
                         yield sse({"type": "search_failed"})
 
             # 5-6. System prompt personalizado (+ skills) + historial (+ resultados de búsqueda)
+            prepared: dict[str, list[str]] = {}
+            if vision_images:
+                yield sse({"type": "vision", "images": len(vision_images)})
+                prepared = await vision_service.prepare_images(vision_images)
             text_messages = build_groq_messages(
-                user.profile, history, body.model, False, skills_block, search_block
+                user.profile, history, body.model, None, skills_block, search_block
             )
             vision_messages = (
-                build_groq_messages(user.profile, history, body.model, True, skills_block, search_block)
-                if wants_vision else None
+                build_groq_messages(user.profile, history, body.model, prepared, skills_block, search_block)
+                if prepared else None
             )
+
+            def text_without_vision() -> list[dict]:
+                """Si ningún modelo con visión responde, el modelo de texto lo dice claramente."""
+                return build_groq_messages(
+                    user.profile, history, body.model, None, skills_block, search_block, vision_down=True
+                )
+
             started_at = time.monotonic()
 
-            # 7-8. Llamar a Groq y retransmitir
+            # 7-8. Llamar a la IA y retransmitir
             source = (
-                ultramax_pass(text_messages, vision_messages, history)
-                if multipass else single_pass(text_messages, vision_messages, body.model, effort_key)
+                ultramax_pass(text_messages, vision_messages, history, body.model, text_without_vision)
+                if multipass else single_pass(text_messages, vision_messages, body.model, effort_key,
+                                              text_without_vision)
             )
             final_phase = not multipass
             async for event in source:
@@ -553,6 +741,8 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
                     yield sse({"type": "phase", "phase": event["phase"]})
                 elif kind == "waiting":
                     yield sse({"type": "waiting", "seconds": event["seconds"]})
+                elif kind == "vision_failed":
+                    yield sse({"type": "vision_failed"})
                 elif kind == "alive":
                     # El modelo está razonando en silencio: mantener viva la conexión
                     if time.monotonic() - last_ping > 3:

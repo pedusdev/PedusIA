@@ -10,6 +10,25 @@ const MODELS = [
   { id: ULTRA_MODEL, name: "PedusGPT 2 PRO ULTRA", icon: "👑", descKey: "model_ultra_desc", ultra: true },
 ];
 
+/* Modelos Labs (de prueba, solo admin y owner): llegan en el perfil desde el servidor */
+const LABS_META = {
+  "pedus-gpt-3-preview": { icon: "🧪", descKey: "model_labs_preview_desc" },
+  "pedus-gpt-3-reasoning": { icon: "🔬", descKey: "model_labs_reasoning_desc" },
+  "pedus-gpt-3-flash": { icon: "✨", descKey: "model_labs_flash_desc" },
+};
+
+/** Modelos que puede elegir el usuario actual (los públicos + los Labs si es admin) */
+function allModels() {
+  const labs = (App.profile && Array.isArray(App.profile.labs) ? App.profile.labs : []).map((model) => ({
+    id: model.id,
+    name: model.name,
+    icon: (LABS_META[model.id] || {}).icon || "🧪",
+    descKey: (LABS_META[model.id] || {}).descKey || "model_labs_preview_desc",
+    labs: true,
+  }));
+  return [...MODELS, ...labs];
+}
+
 /* ===================================================================== */
 /* Selector de modelo (sidebar + inline en el compositor)                 */
 /* ===================================================================== */
@@ -18,20 +37,20 @@ const ModelSelector = {
   containers: ["#model-selector-sidebar", "#model-selector-inline"],
 
   get current() {
-    return MODELS.find((m) => m.id === this.selected) || MODELS[0];
+    return allModels().find((m) => m.id === this.selected) || MODELS[0];
   },
 
   setInitial() {
     const saved = localStorage.getItem("pedus_model");
     let model = saved || (App.profile && App.profile.default_model) || "pedus-gpt-2";
-    if (!MODELS.some((m) => m.id === model)) model = "pedus-gpt-2";
+    if (!allModels().some((m) => m.id === model)) model = "pedus-gpt-2";
     if (model === ULTRA_MODEL && !App.hasUltra) model = "pedus-gpt-2";
     this.selected = model;
     this.render();
   },
 
   select(id, { silent = false } = {}) {
-    const model = MODELS.find((m) => m.id === id);
+    const model = allModels().find((m) => m.id === id);
     if (!model) return;
     if (model.ultra && !App.hasUltra) {
       toast(t("model_locked"), "info");
@@ -67,6 +86,7 @@ const ModelSelector = {
     if (badge) {
       badge.textContent = `${model.icon} ${model.name}`;
       badge.classList.toggle("ultra", !!model.ultra);
+      badge.classList.toggle("labs", !!model.labs);
       badge.classList.toggle("priority", App.hasUltra);
     }
   },
@@ -76,13 +96,24 @@ const ModelSelector = {
     wrap.className = "model-menu";
     const usage = App.profile && App.profile.ultra;
 
-    MODELS.forEach((model) => {
+    let labsHeader = false;
+    allModels().forEach((model) => {
+      if (model.labs && !labsHeader) {
+        // Separador de la categoría Labs (solo la ven admin y owner)
+        labsHeader = true;
+        const head = document.createElement("div");
+        head.className = "model-section labs";
+        head.innerHTML = `<span class="model-section-title"></span><span class="model-section-sub"></span>`;
+        head.querySelector(".model-section-title").textContent = `🧪 ${t("labs_title")}`;
+        head.querySelector(".model-section-sub").textContent = t("labs_sub");
+        wrap.appendChild(head);
+      }
       const locked = model.ultra && !App.hasUltra;
       const option = document.createElement("button");
       option.type = "button";
       option.setAttribute("role", "menuitemradio");
       option.setAttribute("aria-checked", String(model.id === this.selected));
-      option.className = `model-option${model.ultra ? " ultra" : ""}${model.id === this.selected ? " selected" : ""}${locked ? " locked" : ""}`;
+      option.className = `model-option${model.ultra ? " ultra" : ""}${model.labs ? " labs" : ""}${model.id === this.selected ? " selected" : ""}${locked ? " locked" : ""}`;
       if (locked) option.title = t("model_locked");
 
       let usageLine = "";
@@ -94,7 +125,7 @@ const ModelSelector = {
       option.innerHTML = `
         <span class="model-icon">${model.icon}</span>
         <span class="model-option-text">
-          <span class="model-option-name"><span class="mo-name"></span>${model.ultra ? '<span class="badge badge-gold badge-xs">MAX</span>' : ""}${locked ? `<span class="model-lock">${Icons.lock}</span>` : ""}</span>
+          <span class="model-option-name"><span class="mo-name"></span>${model.ultra ? '<span class="badge badge-gold badge-xs">MAX</span>' : ""}${model.labs ? '<span class="badge badge-labs badge-xs">LABS</span>' : ""}${locked ? `<span class="model-lock">${Icons.lock}</span>` : ""}</span>
           <span class="model-option-desc"></span>
           ${usageLine}
         </span>
@@ -222,7 +253,7 @@ const Chat = {
     const button = $("#send-btn");
     if (this.streaming) { button.disabled = false; return; }
     const hasText = $("#message-input").value.trim().length > 0;
-    button.disabled = Files.uploading || (!hasText && !Files.pending);
+    button.disabled = Files.uploading || (!hasText && !Files.ready().length);
   },
 
   setStreaming(streaming) {
@@ -314,28 +345,47 @@ const Chat = {
     return button;
   },
 
+  /** Adjuntos de un mensaje: lista nueva (files) o el adjunto único de versiones anteriores */
+  messageFiles(msg) {
+    if (Array.isArray(msg.files) && msg.files.length) return msg.files.filter((f) => f && f.file_name);
+    if (msg.file_url || msg.file_name) return [{ file_url: msg.file_url, file_type: msg.file_type, file_name: msg.file_name }];
+    return [];
+  },
+
   buildAttachment(msg) {
-    if (!msg.file_url) return null;
+    const files = this.messageFiles(msg);
+    if (!files.length) return null;
+    const safe = (url) => (url && (/^https:\/\//i.test(url) || url.startsWith("blob:")) ? url : "");
+    const images = files.filter((f) => (f.file_type || "").startsWith("image/") && safe(f.file_url));
+    const others = files.filter((f) => !images.includes(f));
     const wrap = document.createElement("div");
     wrap.className = "message-attachment";
-    const safeUrl = /^https:\/\//i.test(msg.file_url) || msg.file_url.startsWith("blob:") ? msg.file_url : "";
-    if ((msg.file_type || "").startsWith("image/") && safeUrl) {
-      const img = document.createElement("img");
-      img.src = safeUrl;
-      img.alt = msg.file_name || "";
-      img.loading = "lazy";
-      img.addEventListener("click", () => window.open(safeUrl, "_blank", "noopener"));
-      wrap.appendChild(img);
-    } else {
+
+    if (images.length) {
+      const grid = document.createElement("div");
+      grid.className = `attachment-grid count-${Math.min(images.length, 4)}`;
+      images.forEach((file, index) => {
+        const img = document.createElement("img");
+        img.src = safe(file.file_url);
+        img.alt = file.file_name || "";
+        img.title = file.file_name || "";
+        img.loading = "lazy";
+        img.addEventListener("click", () => Lightbox.open(images.map((f) => ({ url: safe(f.file_url), name: f.file_name })), index));
+        grid.appendChild(img);
+      });
+      wrap.appendChild(grid);
+    }
+    others.forEach((file) => {
+      const url = safe(file.file_url);
       const chip = document.createElement("a");
       chip.className = "file-chip";
-      if (safeUrl) { chip.href = safeUrl; chip.target = "_blank"; chip.rel = "noopener noreferrer"; }
+      if (url) { chip.href = url; chip.target = "_blank"; chip.rel = "noopener noreferrer"; }
       chip.innerHTML = Icons.file;
       const name = document.createElement("span");
-      name.textContent = msg.file_name || "archivo";
+      name.textContent = file.file_name || "archivo";
       chip.appendChild(name);
       wrap.appendChild(chip);
-    }
+    });
     return wrap;
   },
 
@@ -464,8 +514,8 @@ const Chat = {
     if (this.streaming || Files.uploading) return;
     const input = $("#message-input");
     const text = input.value.trim();
-    const file = Files.pending;
-    if (!text && !file) return;
+    const files = Files.ready();
+    if (!text && !files.length) return;
 
     if (ModelSelector.selected === ULTRA_MODEL && !App.hasUltra) {
       Settings.openPlanModal();
@@ -510,9 +560,10 @@ const Chat = {
       id: null,
       role: "user",
       content: text,
-      file_url: file ? file.file_url : null,
-      file_type: file ? file.file_type : null,
-      file_name: file ? file.file_name : null,
+      file_url: files.length ? files[0].file_url : null,
+      file_type: files.length ? files[0].file_type : null,
+      file_name: files.length ? files[0].file_name : null,
+      files: files.map((f) => ({ id: f.id, file_url: f.file_url, file_type: f.file_type, file_name: f.file_name, file_size: f.file_size })),
     };
     this.showEmpty(false);
     this.appendMessage(userMsg);
@@ -525,11 +576,11 @@ const Chat = {
     const conversationId = this.currentId;
     const ok = await this.stream({
       message: text,
-      fileIds: file ? [file.id] : [],
+      fileIds: files.map((f) => f.id),
       userMsg,
-      restore: { text, file },
+      restore: { text, files },
     });
-    if (ok && isFirst) this.generateTitle(conversationId, text || (file && file.file_name) || "");
+    if (ok && isFirst) this.generateTitle(conversationId, text || files.map((f) => f.file_name).join(", "));
   },
 
   stop() {
@@ -582,7 +633,7 @@ const Chat = {
         if (restore) {
           $("#message-input").value = restore.text;
           this.autoResize();
-          if (restore.file) Files.setPending(restore.file);
+          if (restore.files && restore.files.length) Files.setPending(restore.files);
         }
         if (!this.messages.length) this.showEmpty(true);
       }
@@ -656,6 +707,7 @@ const Chat = {
         break;
       case "token":
         if (!aiMsg.content) {
+          Chat.setVisionStatus(aiMsg, 0);
           Reasoning.answerStarted(aiMsg);
           Skills.setRouting(aiMsg, false);
           WebSearch.setSearching(aiMsg, null);
@@ -673,6 +725,14 @@ const Chat = {
         break;
       case "waiting":
         Reasoning.setWaiting(aiMsg, event.seconds);
+        break;
+      case "vision":
+        // El servidor está preparando las imágenes para la IA
+        Chat.setVisionStatus(aiMsg, event.images || 1);
+        break;
+      case "vision_failed":
+        Chat.setVisionStatus(aiMsg, 0);
+        toast(t("vision_failed"), "warning", 4000);
         break;
       case "skills_routing":
         Skills.setRouting(aiMsg, true);
@@ -698,6 +758,22 @@ const Chat = {
       default:
         break; // "thinking": el indicador de escritura ya está visible
     }
+  },
+
+  /** Indicador "Mirando N imágenes…" dentro de la burbuja (0 = quitarlo) */
+  setVisionStatus(msg, count) {
+    if (!msg || !msg.bubbleEl) return;
+    let row = msg.bubbleEl.querySelector(".vision-status");
+    if (!count) { if (row) row.remove(); return; }
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "vision-status";
+      row.setAttribute("role", "status");
+      msg.bubbleEl.insertBefore(row, msg.contentEl || null);
+    }
+    row.innerHTML = `<span class="vision-eye">${Icons.image || "👁"}</span><span></span>`;
+    row.lastChild.textContent = t("vision_looking", { n: count });
+    this.scrollToBottom();
   },
 
   /** Repinta el markdown como mucho una vez por frame */
@@ -771,6 +847,12 @@ const Chat = {
     }
     if (error.code === "needs_max") {
       Settings.openPlanModal();
+      return;
+    }
+    if (error.code === "labs_only") {
+      // Modelo Labs sin permiso (p. ej. ya no eres admin): volver al modelo normal
+      toast(t("labs_only"), "warning");
+      ModelSelector.select("pedus-gpt-2", { silent: true });
       return;
     }
     if (error.code === "banned" || error.status === 401) return;
@@ -892,5 +974,72 @@ const Chat = {
       this.autoResize();
     }
     this.updateSendState();
+  },
+};
+
+/* ===================================================================== */
+/* Visor de imágenes a pantalla completa (varias imágenes con ← →)        */
+/* ===================================================================== */
+const Lightbox = {
+  items: [],
+  index: 0,
+  el: null,
+
+  open(items, index = 0) {
+    this.items = items.filter((item) => item.url);
+    if (!this.items.length) return;
+    this.index = Math.max(0, Math.min(index, this.items.length - 1));
+    if (!this.el) this.build();
+    this.el.hidden = false;
+    document.body.classList.add("lightbox-open");
+    this.show();
+    this.el.focus();
+  },
+
+  build() {
+    const el = document.createElement("div");
+    el.className = "lightbox";
+    el.tabIndex = -1;
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.innerHTML = `
+      <button type="button" class="lightbox-btn lightbox-close" aria-label="${escapeHtml(t("close"))}">${Icons.x}</button>
+      <button type="button" class="lightbox-btn lightbox-prev" aria-label="←">‹</button>
+      <figure class="lightbox-figure"><img alt=""><figcaption></figcaption></figure>
+      <button type="button" class="lightbox-btn lightbox-next" aria-label="→">›</button>`;
+    el.addEventListener("click", (event) => {
+      if (event.target === el || event.target.closest(".lightbox-close")) this.close();
+      else if (event.target.closest(".lightbox-prev")) this.step(-1);
+      else if (event.target.closest(".lightbox-next")) this.step(1);
+    });
+    el.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.stopPropagation(); this.close(); }
+      else if (event.key === "ArrowLeft") this.step(-1);
+      else if (event.key === "ArrowRight") this.step(1);
+    });
+    document.body.appendChild(el);
+    this.el = el;
+  },
+
+  step(delta) {
+    this.index = (this.index + delta + this.items.length) % this.items.length;
+    this.show();
+  },
+
+  show() {
+    const item = this.items[this.index];
+    const img = this.el.querySelector("img");
+    img.src = item.url;
+    img.alt = item.name || "";
+    const many = this.items.length > 1;
+    this.el.querySelector("figcaption").textContent = `${item.name || ""}${many ? `  ·  ${this.index + 1}/${this.items.length}` : ""}`;
+    this.el.querySelector(".lightbox-prev").hidden = !many;
+    this.el.querySelector(".lightbox-next").hidden = !many;
+  },
+
+  close() {
+    if (!this.el) return;
+    this.el.hidden = true;
+    document.body.classList.remove("lightbox-open");
   },
 };

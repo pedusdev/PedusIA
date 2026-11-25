@@ -14,3 +14,6 @@ pyjwt[crypto]==2.10.1
 
 # Extracción de texto de PDFs adjuntos
 pypdf==5.1.0
+
+# Preparar las imágenes para la IA (girar, reducir y convertir antes de enviarlas)
+Pillow==12.3.0

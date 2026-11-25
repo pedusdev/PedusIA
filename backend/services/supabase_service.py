@@ -189,6 +189,45 @@ class SupabaseService:
         self._raise_for_status(response)
         return self.public_url(bucket, path)
 
+    def storage_path_from_url(self, url: str) -> tuple[str, str] | None:
+        """'.../storage/v1/object/public/uploads/a/b.png' -> ('uploads', 'a/b.png'). None si no es de este Supabase."""
+        from urllib.parse import unquote
+
+        if not url or not settings.SUPABASE_URL or not url.startswith(settings.SUPABASE_URL):
+            return None
+        marker = "/storage/v1/object/"
+        index = url.find(marker)
+        if index < 0:
+            return None
+        rest = url[index + len(marker):].split("?")[0]
+        for prefix in ("public/", "sign/", "authenticated/"):
+            if rest.startswith(prefix):
+                rest = rest[len(prefix):]
+                break
+        bucket, _, path = rest.partition("/")
+        if not bucket or not path:
+            return None
+        return bucket, unquote(path)
+
+    async def download_file(self, bucket: str, path: str, max_bytes: int) -> bytes | None:
+        """
+        Descarga un archivo del Storage con la service key (funciona aunque el bucket sea
+        privado). Devuelve None si no existe o supera max_bytes.
+        """
+        try:
+            response = await self.client.get(
+                f"{settings.SUPABASE_URL}/storage/v1/object/authenticated/{bucket}/{quote(path)}",
+                headers=self._service_auth(),
+                timeout=20.0,
+            )
+        except httpx.HTTPError as error:
+            logger.warning("No se pudo descargar %s/%s: %s", bucket, path, error)
+            return None
+        if response.status_code != 200 or len(response.content) > max_bytes:
+            logger.warning("Descarga de %s/%s fallida (%s)", bucket, path, response.status_code)
+            return None
+        return response.content
+
     async def delete_files(self, bucket: str, paths: list[str]) -> None:
         if not paths:
             return

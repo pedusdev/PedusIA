@@ -7,6 +7,8 @@
    - Muestra en directo el organizador y cada agente (SSE).
    - Nada se escribe sin revisión: menús de opciones con flechas,
      detección de cambios externos y deshacer. ZIP como alternativa.
+   - Niveles de esfuerzo (Bajo → UltraMAX con revisor final) y búsqueda
+     de documentación en internet (🌐), guardados en el navegador.
    ===================================================================== */
 
 const PedusCode = (() => {
@@ -78,6 +80,34 @@ const PedusCode = (() => {
     "pyproject.toml", "cargo.toml", "go.mod", "tsconfig.json", "vite.config.js", "vite.config.ts", "main.js",
     "app.js", "index.js", "main.ts", "index.ts", "styles.css", "style.css"];
 
+  /* Niveles de esfuerzo (iguales que en el backend) */
+  const EFFORTS = [
+    { key: "low", agents: 3, bars: 1 },
+    { key: "medium", agents: 6, bars: 2 },
+    { key: "high", agents: 9, bars: 3 },
+    { key: "ultra", agents: 9, bars: 4 },
+    { key: "ultramax", agents: 8, bars: 5, review: true },
+  ];
+  const EFFORT_ALIASES = {
+    bajo: "low", low: "low", baix: "low", "1": "low",
+    medio: "medium", medium: "medium", mitja: "medium", normal: "medium", "2": "medium",
+    alto: "high", high: "high", alt: "high", "3": "high",
+    ultra: "ultra", "4": "ultra",
+    ultramax: "ultramax", max: "ultramax", "5": "ultramax",
+  };
+  const STORE_EFFORT = "pedus_code_effort";
+  const STORE_WEB = "pedus_code_web";
+
+  /* Logotipo de la bienvenida (se oculta en pantallas estrechas) */
+  const BANNER = [
+    "██████╗ ███████╗██████╗ ██╗   ██╗███████╗ ██████╗ ██████╗ ██████╗ ███████╗",
+    "██╔══██╗██╔════╝██╔══██╗██║   ██║██╔════╝██╔════╝██╔═══██╗██╔══██╗██╔════╝",
+    "██████╔╝█████╗  ██║  ██║██║   ██║███████╗██║     ██║   ██║██║  ██║█████╗  ",
+    "██╔═══╝ ██╔══╝  ██║  ██║██║   ██║╚════██║██║     ██║   ██║██║  ██║██╔══╝  ",
+    "██║     ███████╗██████╔╝╚██████╔╝███████║╚██████╗╚██████╔╝██████╔╝███████╗",
+    "╚═╝     ╚══════╝╚═════╝  ╚═════╝ ╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
+  ].join("\n");
+
   /* Animación del indicador de actividad */
   const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 
@@ -116,7 +146,22 @@ const PedusCode = (() => {
     pristine: true,
     lockedShown: null,
     stick: true,
+    effort: "medium",
+    web: true,
+    runEffort: "medium",
+    runWeb: false,
+    team: null,
+    searchItem: null,
+    reviewer: null,
+    progress: 0,
   };
+
+  /* Preferencias guardadas (esfuerzo y búsqueda web) */
+  try {
+    const savedEffort = localStorage.getItem(STORE_EFFORT);
+    if (EFFORTS.some((item) => item.key === savedEffort)) state.effort = savedEffort;
+    state.web = localStorage.getItem(STORE_WEB) !== "0";
+  } catch (_) { /* almacenamiento no disponible: valores por defecto */ }
 
   /* ------------------------------------------------------------------ */
   /* Comandos                                                            */
@@ -130,6 +175,8 @@ const PedusCode = (() => {
     { name: "guardar", aliases: ["save"], desc: "term_cmd_guardar", busy: true, run: () => saveCmd() },
     { name: "deshacer", aliases: ["undo"], desc: "term_cmd_deshacer", busy: true, run: () => undoCmd() },
     { name: "zip", aliases: ["download"], desc: "term_cmd_zip", busy: true, run: () => zipCmd() },
+    { name: "esfuerzo", aliases: ["effort", "e", "nivel", "level"], desc: "term_cmd_esfuerzo", run: (args) => effortCmd(args) },
+    { name: "web", aliases: ["internet", "search", "buscar"], desc: "term_cmd_web", run: (args) => webCmd(args) },
     { name: "uso", aliases: ["usage", "status"], desc: "term_cmd_uso", free: true, run: () => usageCmd() },
     { name: "limpiar", aliases: ["clear", "cls"], desc: "term_cmd_limpiar", free: true, run: () => clearScreen() },
     { name: "ayuda", aliases: ["help", "?"], desc: "term_cmd_ayuda", free: true, run: () => helpCmd() },
@@ -414,25 +461,52 @@ const PedusCode = (() => {
 
   function printWelcome() {
     const box = el("div", "term-welcome");
+    const banner = el("pre", "term-banner", BANNER);
+    banner.setAttribute("aria-hidden", "true");
     const head = el("div", "term-welcome-head");
-    head.append(el("span", "term-star", "✻"), el("strong", "", t("term_welcome")));
-    box.append(head, el("div", "term-welcome-sub", t("code_subtitle")));
+    head.append(el("span", "term-star", "✻"), el("strong", "", t("term_welcome")), el("span", "term-version", "v2 · 10 IAs"));
+    box.append(banner, head, el("div", "term-welcome-sub", t("code_subtitle")));
     const meta = el("div", "term-welcome-meta");
-    meta.append(el("span", "", "cwd: "), el("span", "term-welcome-cwd", cwdLabel()));
+    const cfg = effortInfo(state.effort);
+    [
+      ["cwd", cwdLabel()],
+      [t("effort_title").toLowerCase(), `${t(`effort_${state.effort}`)} · ${t("code_agents_n", { n: cfg.agents })}`],
+      ["🌐", state.web && webAvailable() ? t("term_web_on_short") : t("term_web_off_short")],
+    ].forEach(([key, value]) => {
+      const row = el("div", "term-welcome-row");
+      row.append(el("span", "term-welcome-key", key), el("span", "term-welcome-val", value));
+      meta.appendChild(row);
+    });
     box.appendChild(meta);
     output().appendChild(box);
 
     if (!App.hasUltra) {
       printLocked();
     } else {
+      const grid = el("div", "term-feature-grid");
+      [
+        ["⚡", "term_feat_team_title", "term_feat_team_text"],
+        ["🎚", "term_feat_effort_title", "term_feat_effort_text"],
+        ["🌐", "term_feat_web_title", "term_feat_web_text"],
+        ["🔍", "term_feat_review_title", "term_feat_review_text"],
+      ].forEach(([icon, title, text]) => {
+        const card = el("div", "term-feature");
+        card.append(el("span", "term-feature-icon", icon), el("strong", "term-feature-title", t(title)), el("span", "term-feature-text", t(text)));
+        grid.appendChild(card);
+      });
+      output().appendChild(grid);
+
       const tips = el("div", "term-tips");
       tips.appendChild(el("div", "term-tips-title", t("term_tips_title")));
       ["term_tip1", "term_tip2", "term_tip3"].forEach((key, index) => {
-        tips.appendChild(el("div", "term-tip", `${index + 1}. ${t(key)}`));
+        const tip = el("div", "term-tip");
+        tip.append(el("span", "term-tip-n", `${index + 1}`), el("span", "", t(key)));
+        tips.appendChild(tip);
       });
       const row = el("div", "term-chips");
       if (fsSupported()) row.appendChild(chip("📁 /carpeta", () => submitText("/carpeta")));
       row.appendChild(chip("✨ /nuevo", () => submitText("/nuevo")));
+      row.appendChild(chip("🎚 /esfuerzo", () => submitText("/esfuerzo")));
       row.appendChild(chip("? /ayuda", () => submitText("/ayuda")));
       tips.appendChild(row);
       const tryRow = el("div", "term-try");
@@ -483,8 +557,109 @@ const PedusCode = (() => {
     const field = input();
     field.disabled = locked;
     field.placeholder = locked ? t("code_locked_text") : t("term_placeholder");
-    $("#term-hint-left").textContent = state.running ? `${t("term_hint_running")} · ${t("term_hint")}` : t("term_hint");
+    $("#term-hint-left").textContent = state.running ? `${t("term_hint_running")} · ${t("term_hint")}` : `${t("term_hint")} · ${t("term_hint_effort")}`;
     renderUsage();
+    renderControls();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Esfuerzo y búsqueda web                                             */
+  /* ------------------------------------------------------------------ */
+  function effortInfo(key) {
+    return EFFORTS.find((item) => item.key === key) || EFFORTS[1];
+  }
+
+  /** ¿El servidor tiene buscadores configurados? (si no se sabe, se asume que sí) */
+  function webAvailable() {
+    return !(App.config && App.config.web_search === false);
+  }
+
+  function effortBars(bars) {
+    const wrap = el("span", "term-effort-bars");
+    for (let i = 1; i <= 5; i += 1) wrap.appendChild(el("i", i <= bars ? "on" : ""));
+    return wrap;
+  }
+
+  function renderControls() {
+    const box = $("#term-controls");
+    if (!box) return;
+    const locked = !App.hasUltra;
+    box.hidden = locked;
+    if (locked) return;
+    const group = $("#term-effort");
+    if (!group.childElementCount) {
+      EFFORTS.forEach((item) => {
+        const button = el("button", `term-effort-btn e-${item.key}`);
+        button.type = "button";
+        button.dataset.effort = item.key;
+        button.setAttribute("role", "radio");
+        button.append(effortBars(item.bars), el("span", "term-effort-label"));
+        button.addEventListener("click", () => setEffort(item.key));
+        group.appendChild(button);
+      });
+    }
+    group.setAttribute("aria-label", t("effort_title"));
+    group.querySelectorAll(".term-effort-btn").forEach((button) => {
+      const key = button.dataset.effort;
+      const active = key === state.effort;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-checked", active ? "true" : "false");
+      button.disabled = state.running;
+      button.title = t(`code_effort_${key}_desc`);
+      button.querySelector(".term-effort-label").textContent = t(`effort_${key}`);
+    });
+    const web = $("#term-web");
+    const available = webAvailable();
+    const on = state.web && available;
+    web.classList.toggle("on", on);
+    web.disabled = state.running || !available;
+    web.setAttribute("aria-pressed", on ? "true" : "false");
+    web.title = available ? (on ? t("term_web_on") : t("term_web_off")) : t("term_web_unavailable");
+    web.querySelector(".term-web-label").textContent = on ? t("term_web_on_short") : t("term_web_off_short");
+    $("#term-effort-info").textContent = t(`code_effort_${state.effort}_desc`);
+  }
+
+  function setEffort(key, { announce = false } = {}) {
+    if (!EFFORTS.some((item) => item.key === key)) return;
+    state.effort = key;
+    try { localStorage.setItem(STORE_EFFORT, key); } catch (_) { /* sin almacenamiento */ }
+    renderControls();
+    if (announce) {
+      const item = printItem(t("term_effort_set", { level: t(`effort_${key}`) }), key === "ultramax" ? "accent" : "green");
+      addSub(item, t(`code_effort_${key}_desc`), "c-dim");
+    }
+  }
+
+  function setWeb(on, { announce = false } = {}) {
+    state.web = !!on;
+    try { localStorage.setItem(STORE_WEB, on ? "1" : "0"); } catch (_) { /* sin almacenamiento */ }
+    renderControls();
+    if (announce) printItem(on ? t("term_web_on") : t("term_web_off"), on ? "green" : "queued", "🌐");
+  }
+
+  function cycleEffort(direction = 1) {
+    const index = EFFORTS.findIndex((item) => item.key === state.effort);
+    setEffort(EFFORTS[(index + direction + EFFORTS.length) % EFFORTS.length].key);
+  }
+
+  async function effortCmd(args) {
+    const wanted = EFFORT_ALIASES[String(args || "").toLowerCase().replace(/[^a-z0-9]/g, "")];
+    if (args && wanted) { setEffort(wanted, { announce: true }); return; }
+    if (args) printLine(t("term_effort_unknown", { value: args }), "c-yellow");
+    const options = EFFORTS.map((item) => `${t(`effort_${item.key}`)} — ${t(`code_effort_${item.key}_desc`)}`);
+    const current = EFFORTS.findIndex((item) => item.key === state.effort);
+    const promise = choose(t("term_effort_question"), [...options, t("cancel")]);
+    if (state.choice) state.choice.setIndex(current);
+    const pick = await promise;
+    if (pick >= 0 && pick < EFFORTS.length) setEffort(EFFORTS[pick].key, { announce: true });
+  }
+
+  function webCmd(args) {
+    const value = String(args || "").toLowerCase();
+    if (!webAvailable()) { printLine(t("term_web_unavailable"), "c-yellow"); return; }
+    if (["on", "si", "sí", "yes", "1", "activar", "true"].includes(value)) setWeb(true, { announce: true });
+    else if (["off", "no", "0", "desactivar", "false"].includes(value)) setWeb(false, { announce: true });
+    else setWeb(!state.web, { announce: true });
   }
 
   function renderUsage() {
@@ -503,7 +678,10 @@ const PedusCode = (() => {
     state.statusMain = text;
     const box = $("#term-status");
     box.innerHTML = "";
-    box.append(el("span", "term-spin", SPINNER[0]), el("span", "term-status-main"), el("span", "term-status-meta"));
+    const bar = el("span", "term-status-bar");
+    bar.appendChild(el("i"));
+    box.append(el("span", "term-spin", SPINNER[0]), el("span", "term-status-main"), el("span", "term-status-meta"), bar);
+    state.progress = 0;
     box.hidden = false;
     clearInterval(state.statusTimer);
     state.statusTimer = setInterval(() => { state.spinner += 1; renderStatus(); }, 120);
@@ -524,6 +702,21 @@ const PedusCode = (() => {
     const meta = box.querySelector(".term-status-meta");
     meta.textContent = ` (${formatSeconds((Date.now() - state.startedAt) / 1000)} · ${armed ? t("term_esc_again") : t("term_hint_running")})`;
     meta.classList.toggle("armed", armed);
+    const fill = box.querySelector(".term-status-bar i");
+    if (fill) fill.style.width = `${Math.round(state.progress * 100)}%`;
+    box.querySelector(".term-status-bar").classList.toggle("indeterminate", !state.progress);
+  }
+
+  /** Progreso global (0-1): organizador, archivos entregados y revisor */
+  function setProgress(value) {
+    state.progress = Math.max(state.progress, Math.min(1, value));
+    renderStatus();
+  }
+
+  function fileProgress() {
+    const total = Math.max(state.plannedFiles, state.deliveredFiles, 1);
+    const share = effortInfo(state.runEffort).review ? 0.75 : 0.9;
+    return 0.1 + share * (state.deliveredFiles / total);
   }
 
   function stopStatus() {
@@ -701,6 +894,7 @@ const PedusCode = (() => {
         event.preventDefault();
         const typed = field.value.slice(1).toLowerCase();
         const exact = findCommand(typed);
+        event.stopPropagation();
         submitText(exact ? field.value : `/${state.suggestions[state.suggestIndex].name}`);
         return;
       }
@@ -714,7 +908,14 @@ const PedusCode = (() => {
 
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
+      // Que este mismo Enter no elija la primera opción de un menú que abra la tarea
+      event.stopPropagation();
       submit();
+      return;
+    }
+    if (event.key === "Tab" && event.shiftKey && !state.running && App.hasUltra) {
+      event.preventDefault();
+      cycleEffort(1);
       return;
     }
     if (event.key === "ArrowUp" && field.selectionStart === 0 && field.selectionEnd === 0 && !state.choice) {
@@ -752,7 +953,8 @@ const PedusCode = (() => {
     state.stick = true;
     if (text.startsWith("/") || text === "?") runCommand(text);
     else runTask(text);
-    focusInput();
+    // Si se abrió un menú de opciones, el foco se queda en él (flechas y Enter)
+    if (!state.choice) focusInput();
   }
 
   function runCommand(text) {
@@ -762,8 +964,9 @@ const PedusCode = (() => {
     if (!cmd) { printLine(t("term_unknown_cmd", { cmd: `/${name}` }), "c-red"); return; }
     if (!App.hasUltra && !cmd.free) { printLocked(); return; }
     if ((state.running || state.saving) && cmd.busy) { printLine(t("term_busy"), "c-yellow"); return; }
+    const args = text === "?" ? "" : text.slice(1).split(/\s+/).slice(1).join(" ").trim();
     Promise.resolve()
-      .then(() => cmd.run())
+      .then(() => cmd.run(args))
       .catch(() => printError(t("code_error_generic")));
   }
 
@@ -948,6 +1151,8 @@ const PedusCode = (() => {
       folder_name: state.dirHandle ? state.folderName.slice(0, 200) : "",
       tree: state.scan ? state.scan.tree : [],
       files: state.scan ? state.scan.files : [],
+      effort: state.effort,
+      web_search: state.web && webAvailable(),
     };
 
     state.agents.clear();
@@ -956,6 +1161,11 @@ const PedusCode = (() => {
     state.undo = null;
     state.plannedFiles = 0;
     state.deliveredFiles = 0;
+    state.team = null;
+    state.searchItem = null;
+    state.reviewer = null;
+    state.runEffort = body.effort;
+    state.runWeb = body.web_search;
     setRunning(true);
     startStatus(t("term_status_planning"));
     const controller = new AbortController();
@@ -1061,11 +1271,29 @@ const PedusCode = (() => {
           App.profile.code = { ...(App.profile.code || {}), ...event.usage };
           renderUsage();
         }
+        if (event.effort) state.runEffort = event.effort;
+        state.runWeb = !!event.web_search;
+        printRunHeader(event);
         return false;
-      case "planner":
+      case "search":
+        onSearch(event);
+        return false;
+      case "sources":
+        onSources(event);
+        return false;
+      case "search_failed":
+        onSearchFailed();
+        return false;
+      case "planner": {
+        const model = event.model ? ` · ${event.model}` : "";
         setStatus(event.status === "waiting"
           ? `${t("term_status_planning")} · ${t("code_waiting", { s: Math.ceil(event.seconds || 1) })}`
-          : t("term_status_planning"));
+          : `${t("term_status_planning")}${model}`);
+        setProgress(0.04);
+        return false;
+      }
+      case "review":
+        onReview(event);
         return false;
       case "plan":
         renderPlan(event);
@@ -1104,6 +1332,122 @@ const PedusCode = (() => {
     if (item) addSub(item, t("code_refunded"), "c-dim");
   }
 
+  /** Cabecera de la ejecución: nivel de esfuerzo, agentes y búsqueda web */
+  function printRunHeader(event) {
+    const key = event.effort || state.runEffort;
+    const row = el("div", `term-run-header e-${key}`);
+    const badge = el("span", "term-run-effort");
+    badge.append(effortBars(effortInfo(key).bars), el("span", "", t(`effort_${key}`)));
+    row.appendChild(badge);
+    row.appendChild(el("span", "term-run-meta", t("code_agents_upto", { n: event.agents_max || effortInfo(key).agents })));
+    if (effortInfo(key).review) row.appendChild(el("span", "term-run-meta", `🔍 ${t("code_reviewer")}`));
+    row.appendChild(el("span", `term-run-meta ${event.web_search ? "on" : "off"}`, `🌐 ${event.web_search ? t("term_web_on_short") : t("term_web_off_short")}`));
+    append(row);
+  }
+
+  function onSearch(event) {
+    const item = printItem(t("code_searching"), "working", "🌐");
+    item.root.classList.add("term-search");
+    const queries = (event.queries || []).slice(0, 4);
+    if (queries.length) {
+      const list = el("div", "term-queries");
+      queries.forEach((query) => list.appendChild(el("span", "term-query", query)));
+      item.subs.appendChild(list);
+    }
+    state.searchItem = item;
+    setStatus(t("code_searching"));
+  }
+
+  function onSources(event) {
+    const item = state.searchItem || printItem("", "green", "🌐");
+    const sources = (event.sources || []).filter((source) => /^https?:\/\//i.test(String(source.url || "")));
+    item.dot.className = "term-bullet b-green";
+    item.label.textContent = t("code_sources_found", { n: sources.length });
+    const list = el("div", "term-sources");
+    sources.slice(0, 8).forEach((source, index) => {
+      const link = el("a", "term-source");
+      link.href = source.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.append(
+        el("span", "term-source-n", `[${source.n || index + 1}]`),
+        el("span", "term-source-title", source.title || source.domain || source.url),
+        el("span", "term-source-domain", source.domain || ""),
+      );
+      list.appendChild(link);
+    });
+    item.subs.appendChild(list);
+    state.searchItem = null;
+    scrollDown();
+  }
+
+  function onSearchFailed() {
+    const item = state.searchItem || printItem("", "yellow", "🌐");
+    item.dot.className = "term-bullet b-yellow";
+    item.label.textContent = t("code_search_failed");
+    state.searchItem = null;
+  }
+
+  /** Revisor final de UltraMAX */
+  function onReview(event) {
+    let reviewer = state.reviewer;
+    if (!reviewer) {
+      const item = makeItem("", "working", "⏺");
+      item.root.classList.add("term-agent", "term-reviewer");
+      const name = el("span", "term-agent-name", `🔍 ${t("code_reviewer")}`);
+      const model = el("span", "term-model-tag");
+      model.hidden = true;
+      item.label.append(name, el("span", "term-dim", ` · ${t("code_reviewer_role")}`), model);
+      const statusEl = addSub(item, t("code_review_working", { n: event.files || state.results.size }), "term-agent-status");
+      const bar = el("div", "term-agent-bar indeterminate");
+      bar.appendChild(el("i"));
+      item.subs.appendChild(bar);
+      if (state.team) {
+        const foot = state.team.root.querySelector(".term-team-foot");
+        if (foot) foot.remove();
+        state.team.list.appendChild(item.root);
+      } else {
+        append(item.root);
+      }
+      reviewer = { item, statusEl, bar, model, files: event.files || state.results.size };
+      state.reviewer = reviewer;
+      setStatus(t("code_review_working", { n: reviewer.files }));
+      setProgress(0.86);
+    }
+    if (event.model) { reviewer.model.textContent = event.model; reviewer.model.hidden = false; }
+    if (event.status === "working") {
+      if (event.chars) reviewer.statusEl.textContent = t("code_agent_writing", { n: formatNumber(event.chars) });
+    } else if (event.status === "done") {
+      const fixed = event.fixed || [];
+      reviewer.item.dot.className = "term-bullet b-done";
+      reviewer.statusEl.textContent = fixed.length ? t("code_review_done", { n: fixed.length }) : t("code_review_clean");
+      reviewer.bar.classList.remove("indeterminate");
+      reviewer.bar.querySelector("i").style.width = "100%";
+      reviewer.item.root.classList.add("is-done");
+      if (fixed.length) {
+        const files = el("div", "term-agent-files");
+        fixed.forEach((path) => {
+          const fileChip = el("span", "term-fchip done reviewed");
+          fileChip.append(el("span", "term-fchip-sym", "✓"), el("span", "term-fchip-path", path));
+          files.appendChild(fileChip);
+        });
+        reviewer.item.subs.appendChild(files);
+      }
+      if (event.notes) {
+        const notes = el("div", "term-sub term-agent-notes", event.notes);
+        reviewer.item.subs.appendChild(notes);
+      }
+      setProgress(0.98);
+    } else if (event.status === "error") {
+      reviewer.item.dot.className = "term-bullet b-waiting";
+      reviewer.statusEl.textContent = event.message || t("code_review_error");
+      reviewer.statusEl.parentElement.classList.add("c-yellow");
+      reviewer.bar.classList.remove("indeterminate");
+      reviewer.item.root.classList.add("is-done");
+    }
+    scrollDown();
+  }
+
   function onDone(event) {
     stopStatus();
     const files = event.files || 0;
@@ -1111,6 +1455,9 @@ const PedusCode = (() => {
     const item = files > 0
       ? printItem(t("code_done", { n: files, s: seconds }), "green")
       : printItem(t("code_no_files"), "yellow");
+    if (files > 0) item.root.classList.add("term-done");
+    if (event.fixed) addSub(item, `🔍 ${t("code_review_done", { n: event.fixed })}`, "c-green");
+    if (event.effort) addSub(item, `${t("effort_title")}: ${t(`effort_${event.effort}`)}`, "c-dim");
     if (event.failed && event.failed.length) {
       const names = event.failed.map((id) => {
         const agent = state.agents.get(id);
@@ -1124,18 +1471,47 @@ const PedusCode = (() => {
   /* ------------------------------------------------------------------ */
   /* Organizador y agentes                                               */
   /* ------------------------------------------------------------------ */
+  /** Igual que printItem, pero sin añadirlo a la salida (para meterlo en un panel) */
+  function makeItem(text, color = "", bullet = "⏺") {
+    const root = el("div", "term-item");
+    const head = el("div", "term-item-head");
+    const dot = el("span", `term-bullet ${color ? `b-${color}` : ""}`.trim(), bullet);
+    const label = el("span", "term-item-text", text);
+    head.append(dot, label);
+    const subs = el("div", "term-subs");
+    root.append(head, subs);
+    return { root, dot, label, subs };
+  }
+
   function renderPlan(plan) {
     const agents = plan.agents || [];
     state.plannedFiles = agents.reduce((sum, agent) => sum + (agent.files || []).length, 0);
     const planItem = printItem(plan.summary || t("term_plan"), "accent");
     addSub(planItem, t("code_plan_ready", { agents: agents.length, files: state.plannedFiles }), "c-dim");
 
+    // Panel del equipo: cabecera con el nivel y una tarjeta por agente
+    const team = el("div", `term-team e-${state.runEffort}`);
+    const head = el("div", "term-team-head");
+    const title = el("span", "term-team-title", t("code_team", { n: agents.length }));
+    const counter = el("span", "term-team-count", `0/${state.plannedFiles}`);
+    head.append(title, el("span", "term-team-effort", t(`effort_${state.runEffort}`)), counter);
+    const list = el("div", "term-team-list");
+    team.append(head, list);
+    append(team);
+    state.team = { root: team, list, counter };
+
     agents.forEach((agent) => {
-      const item = printItem("", "queued");
+      const item = makeItem("", "queued");
       item.root.classList.add("term-agent");
       item.label.append(el("span", "term-agent-name", `${agent.emoji || "🤖"} ${agent.name || `#${agent.id}`}`));
-      if (agent.role) item.label.append(el("span", "term-dim", ` · ${agent.role}`));
+      if (agent.role) item.label.append(el("span", "term-dim term-agent-role", ` · ${agent.role}`));
+      const model = el("span", "term-model-tag");
+      model.hidden = true;
+      item.label.append(model);
       const statusEl = addSub(item, t("code_agent_queued"), "term-agent-status");
+      const bar = el("div", "term-agent-bar");
+      bar.appendChild(el("i"));
+      item.subs.appendChild(bar);
       const filesEl = el("div", "term-agent-files");
       (agent.files || []).forEach((file) => {
         const fileChip = el("span", `term-fchip ${file.action === "edit" ? "edit" : "create"}`);
@@ -1148,10 +1524,27 @@ const PedusCode = (() => {
       const notesEl = el("div", "term-sub term-agent-notes");
       notesEl.hidden = true;
       item.subs.appendChild(notesEl);
-      state.agents.set(agent.id, { data: agent, item, statusEl, filesEl, notesEl, status: "queued" });
+      list.appendChild(item.root);
+      state.agents.set(agent.id, {
+        data: agent, item, statusEl, filesEl, notesEl, bar, model, status: "queued",
+        planned: (agent.files || []).length, delivered: 0,
+      });
     });
+    if (plan.review) {
+      const hint = el("div", "term-team-foot", `🔍 ${t("code_review_planned")}`);
+      team.appendChild(hint);
+    }
     setStatus(t("term_status_working", { done: 0, total: state.plannedFiles }));
+    setProgress(0.1);
     scrollDown();
+  }
+
+  function updateAgentBar(entry) {
+    const fill = entry.bar.querySelector("i");
+    const ratio = entry.planned ? Math.min(1, entry.delivered / entry.planned) : (entry.status === "done" ? 1 : 0);
+    fill.style.width = `${Math.round((entry.status === "done" ? 1 : ratio) * 100)}%`;
+    entry.bar.classList.toggle("indeterminate", entry.status === "working" && !entry.delivered);
+    entry.bar.classList.toggle("is-error", entry.status === "error");
   }
 
   function setAgentStatus(entry, status, text) {
@@ -1159,11 +1552,19 @@ const PedusCode = (() => {
     entry.item.dot.className = `term-bullet b-${status}`;
     entry.statusEl.textContent = text;
     entry.statusEl.parentElement.classList.toggle("c-red", status === "error");
+    entry.item.root.classList.toggle("is-working", status === "working" || status === "waiting");
+    entry.item.root.classList.toggle("is-done", status === "done");
+    entry.item.root.classList.toggle("is-error", status === "error");
+    if (entry.bar) updateAgentBar(entry);
   }
 
   function updateAgent(event) {
     const entry = state.agents.get(event.id);
     if (!entry) return;
+    if (event.model && entry.model) {
+      entry.model.textContent = event.model;
+      entry.model.hidden = false;
+    }
     switch (event.status) {
       case "working":
         setAgentStatus(entry, "working", event.chars ? t("code_agent_writing", { n: formatNumber(event.chars) }) : t("code_agent_thinking"));
@@ -1194,6 +1595,14 @@ const PedusCode = (() => {
     state.agents.forEach((entry) => {
       if (["queued", "working", "waiting"].includes(entry.status)) setAgentStatus(entry, "error", t("code_agent_stopped"));
     });
+    const reviewer = state.reviewer;
+    if (reviewer && !reviewer.item.root.classList.contains("is-done")) {
+      reviewer.item.dot.className = "term-bullet b-error";
+      reviewer.statusEl.textContent = t("code_agent_stopped");
+      reviewer.bar.classList.remove("indeterminate");
+      reviewer.item.root.classList.add("is-done");
+    }
+    if (state.searchItem) onSearchFailed();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1211,6 +1620,7 @@ const PedusCode = (() => {
   function addResult(event) {
     const path = safePath(event.path);
     if (!path) return;
+    const previous = state.results.get(path);
     const original = state.snapshot.has(path) ? state.snapshot.get(path) : null;
     const exists = state.existing.has(path);
     const content = String(event.content ?? "");
@@ -1230,10 +1640,25 @@ const PedusCode = (() => {
       identical,
       selected: !flags.includes("truncated") && !flags.includes("shorter") && !identical,
       saved: false,
+      reviewed: !!event.reviewed,
     };
     result.stats = lineStats(result);
+    // El revisor de UltraMAX sustituye la versión de un agente: no cuenta como archivo nuevo
+    if (event.reviewed && previous) {
+      result.agentId = previous.agentId;
+      state.results.set(path, result);
+      const owner = state.agents.get(previous.agentId);
+      const ownerChip = owner && Array.from(owner.filesEl.children).find((node) => node.dataset.path === path);
+      if (ownerChip) {
+        ownerChip.classList.add("reviewed");
+        ownerChip.querySelector(".term-fchip-stat").textContent = ` +${result.stats.add}${result.stats.del ? ` −${result.stats.del}` : ""} 🔍`;
+      }
+      if (state.review) renderReviewRows();
+      return;
+    }
     state.results.set(path, result);
     state.deliveredFiles += 1;
+    if (state.team) state.team.counter.textContent = `${state.deliveredFiles}/${Math.max(state.plannedFiles, state.deliveredFiles)}`;
 
     // Marcar el archivo en la tarjeta del agente
     const entry = state.agents.get(event.agent_id);
@@ -1249,8 +1674,11 @@ const PedusCode = (() => {
       if (event.truncated) fileChip.classList.add("warn");
       fileChip.querySelector(".term-fchip-sym").textContent = event.truncated ? "!" : "✓";
       fileChip.querySelector(".term-fchip-stat").textContent = ` +${result.stats.add}${result.stats.del ? ` −${result.stats.del}` : ""}`;
+      entry.delivered += 1;
+      updateAgentBar(entry);
     }
     setStatus(t("term_status_working", { done: state.deliveredFiles, total: Math.max(state.plannedFiles, state.deliveredFiles) }));
+    setProgress(fileProgress());
   }
 
   function selectedResults() {
@@ -1304,7 +1732,9 @@ const PedusCode = (() => {
       const stats = el("span", "term-fstat");
       stats.append(el("span", "c-green", `+${result.stats.add}`));
       if (result.stats.del) stats.append(el("span", "c-red", ` −${result.stats.del}`));
-      row.append(check, name, badge, stats);
+      row.append(check, name, badge);
+      if (result.reviewed) row.append(el("span", "term-badge reviewed", t("code_badge_reviewed")));
+      row.append(stats);
       wrap.appendChild(row);
 
       const flagTexts = result.flags.map((flag) => t(`code_flag_${flag}`));
@@ -1676,6 +2106,10 @@ const PedusCode = (() => {
       updateSuggest();
     });
     field.addEventListener("blur", () => setTimeout(hideSuggest, 120));
+    $("#term-web").addEventListener("click", () => {
+      setWeb(!state.web);
+      focusInput();
+    });
 
     const body = $("#term-body");
     // Teclas de los menús de opciones y cancelación con Esc
@@ -1741,6 +2175,9 @@ const PedusCode = (() => {
     state.historyIndex = -1;
     state.lockedShown = null;
     state.pristine = true;
+    state.team = null;
+    state.searchItem = null;
+    state.reviewer = null;
     if (state.initialized) output().innerHTML = "";
   }
 

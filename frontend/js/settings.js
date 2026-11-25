@@ -95,7 +95,7 @@ const Settings = {
   fillModelSelect() {
     const select = $("#pref-default-model");
     select.innerHTML = "";
-    MODELS.forEach((model) => {
+    (typeof allModels === "function" ? allModels() : MODELS).forEach((model) => {
       const option = document.createElement("option");
       option.value = model.id;
       const locked = model.ultra && !App.hasUltra;
@@ -105,6 +105,7 @@ const Settings = {
     });
     const current = App.profile.default_model || "pedus-gpt-2";
     select.value = current === ULTRA_MODEL && !App.hasUltra ? "pedus-gpt-2" : current;
+    if (select.selectedIndex < 0) select.value = "pedus-gpt-2";
   },
 
   updateBioCounter() {

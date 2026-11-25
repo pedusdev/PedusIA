@@ -159,9 +159,37 @@ class Settings:
     MODEL_CHAIN_TITLE = _env_chain(
         "GROQ_MODEL_TITLE", "openai/gpt-oss-20b,mistral:ministral-8b-latest,qwen/qwen3.8-27b"
     )
-    # Modelo con visión para analizar imágenes adjuntas (vacío = desactivado)
+    # Modelo con visión de Groq para analizar imágenes adjuntas (el primero de la cadena de visión)
     _vision = _env("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
     GROQ_VISION_MODEL = RETIRED_MODELS.get(_vision, _vision)
+    # Cadena de modelos CON VISIÓN: si uno falla, está saturado o no existe, se prueba el siguiente
+    # (de otro proveedor y con otra clave). Así la IA casi nunca dice "no puedo ver la imagen".
+    # Los "nvidia:" y "mistral:" se saltan solos si no hay clave de ese proveedor.
+    MODEL_CHAIN_VISION = _env_chain(
+        "MODEL_CHAIN_VISION",
+        ",".join(item for item in (
+            GROQ_VISION_MODEL,
+            "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia:moonshotai/kimi-k3.1-pro",
+            "mistral:mistral-medium-latest",
+            "nvidia:google/gemma-3-12b-it",
+            "mistral:mistral-small-latest",
+        ) if item),
+    )
+    # Visión para los esfuerzos Ultra/UltraMAX y los modelos Labs: los más potentes primero
+    MODEL_CHAIN_VISION_DEEP = _env_chain(
+        "MODEL_CHAIN_VISION_DEEP",
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b,"
+        + ",".join(MODEL_CHAIN_VISION),
+    )
+    VISION_ENABLED = _env("VISION_ENABLED", "true").lower() != "false"
+    # Imágenes que se envían a la IA por petición (las más recientes de la conversación)
+    VISION_MAX_IMAGES = max(1, min(8, _env_int("VISION_MAX_IMAGES", 5)))
+    # Mensajes del usuario hacia atrás en los que se buscan imágenes (para poder preguntar
+    # "¿y qué pone abajo?" sobre una foto enviada antes)
+    VISION_HISTORY_MESSAGES = max(1, min(10, _env_int("VISION_HISTORY_MESSAGES", 4)))
+    # Lado máximo (px) al que se reducen las imágenes antes de enviarlas (más rápido y compatible)
+    VISION_MAX_SIDE = max(512, _env_int("VISION_MAX_SIDE", 1568))
     # Modelo de transcripción (respaldo de voz para navegadores sin Web Speech API)
     GROQ_STT_MODEL = _env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 
@@ -181,6 +209,31 @@ class Settings:
     MODEL_CHAIN_ROUTER = _env_chain(
         "GROQ_MODEL_ROUTER", "openai/gpt-oss-20b,mistral:ministral-8b-latest,qwen/qwen3.8-27b"
     )
+    # --- Modelos Labs (SOLO admin y owner): modelos de prueba mucho más potentes en NVIDIA NIM ---
+    # Necesitan NVIDIA_API_KEY (puedes poner varias: NVIDIA_API_KEY_2...). Si NVIDIA falla o no
+    # hay clave, usan de respaldo los mejores modelos de Mistral y Groq.
+    LABS_ENABLED = _env("LABS_ENABLED", "true").lower() != "false"
+    # PedusGPT 3 Preview: el más inteligente (Kimi K3.1 Pro, Nemotron 3 Ultra 550B, Mistral Large 4 1T)
+    MODEL_CHAIN_LABS = _env_chain(
+        "MODEL_CHAIN_LABS",
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:nvidia/nemotron-3-ultra-550b-a55b,"
+        "nvidia:mistralai/mistral-large-4-1t-a52b,nvidia:z-ai/glm-5.3-flash,mistral:mistral-large-4,"
+        "openai/gpt-oss-120b",
+    )
+    # PedusGPT 3 Reasoning Preview: piensa a fondo antes de responder (mates, ciencias, lógica)
+    MODEL_CHAIN_LABS_REASON = _env_chain(
+        "MODEL_CHAIN_LABS_REASON",
+        "nvidia:nvidia/nemotron-3-ultra-550b-a55b,nvidia:stepfun-ai/step-5-preview,"
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:mistralai/mistral-large-4-1t-a52b,mistral:mistral-large-4,"
+        "openai/gpt-oss-120b",
+    )
+    # PedusGPT 3 Flash Preview: casi tan listo y mucho más rápido
+    MODEL_CHAIN_LABS_FLASH = _env_chain(
+        "MODEL_CHAIN_LABS_FLASH",
+        "nvidia:minimaxai/minimax-m3.1-flash,nvidia:z-ai/glm-5.3-flash,"
+        "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b,mistral:mistral-medium-latest,openai/gpt-oss-120b",
+    )
+
     # Respuestas UltraMAX al día para MAX/admin (el owner no tiene límite)
     ULTRAMAX_DAILY_LIMIT = _env_int("ULTRAMAX_DAILY_LIMIT", 10)
     # Segundos máximos que se espera a Groq cuando responde 429 antes de probar otro modelo
@@ -286,6 +339,23 @@ class Settings:
         "PEDUSCODE_WORKER_MODELS",
         "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b,mistral:mistral-medium-latest",
     )
+    # Modelos rápidos (esfuerzo Bajo) y potentes (esfuerzos Ultra y UltraMAX, NVIDIA NIM / Mistral).
+    # Los potentes se saltan si no hay NVIDIA_API_KEY ni MISTRAL_API_KEY (entonces se usan los normales).
+    PEDUSCODE_FAST_MODELS = _env_chain(
+        "PEDUSCODE_FAST_MODELS",
+        "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b,mistral:mistral-small-latest",
+    )
+    PEDUSCODE_STRONG_MODELS = _env_chain(
+        "PEDUSCODE_STRONG_MODELS",
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:mistralai/mistral-large-4-1t-a52b,nvidia:z-ai/glm-5.3-flash,"
+        "nvidia:minimaxai/minimax-m3.1-flash,mistral:mistral-large-4,mistral:mistral-medium-latest",
+    )
+    PEDUSCODE_STRONG_PLANNER_MODELS = _env_chain(
+        "PEDUSCODE_STRONG_PLANNER_MODELS",
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:mistralai/mistral-large-4-1t-a52b,mistral:mistral-large-4",
+    )
+    # Búsqueda web en PedusCode (documentación actual de librerías y APIs)
+    PEDUSCODE_WEB_SEARCH = _env("PEDUSCODE_WEB_SEARCH", "true").lower() != "false"
     # Máximo de agentes trabajadores (organizador + 9 = 10 llamadas)
     PEDUSCODE_MAX_AGENTS = max(1, min(9, _env_int("PEDUSCODE_MAX_AGENTS", 9)))
     # Tokens por minuto que permite Groq a CADA modelo en tu cuenta
@@ -296,6 +366,8 @@ class Settings:
 
     # --- Límites ---
     MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_MB", 10) * 1024 * 1024
+    # Archivos (imágenes, PDF, texto) que se pueden adjuntar en un mismo mensaje
+    MAX_ATTACHMENTS = max(1, min(10, _env_int("MAX_ATTACHMENTS", 5)))
     MAX_AVATAR_BYTES = 5 * 1024 * 1024
     MAX_MESSAGE_CHARS = _env_int("MAX_MESSAGE_CHARS", 16000)
     HISTORY_LIMIT = _env_int("HISTORY_LIMIT", 20)

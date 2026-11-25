@@ -291,7 +291,7 @@
           <div class="composer-toolbar">
             <div class="composer-tools">
               <button type="button" id="attach-btn" class="icon-btn" data-icon="paperclip" data-i18n-title="attach"></button>
-              <input type="file" id="file-input" accept="image/jpeg,image/png,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,.txt,.md,.csv" hidden />
+              <input type="file" id="file-input" multiple accept="image/jpeg,image/png,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,.txt,.md,.csv" hidden />
               <button type="button" id="mic-btn" class="icon-btn" data-icon="mic" data-i18n-title="mic"></button>
               <!-- Modo pensar: clic = activar/desactivar · flecha = nivel de esfuerzo -->
               <div id="think-group" class="think-group">
@@ -340,6 +340,12 @@
               <textarea id="term-input" class="term-input" rows="1" spellcheck="false" autocomplete="off" maxlength="4000" aria-label="PedusCode" data-i18n-placeholder="term_placeholder"></textarea>
             </div>
             <div id="term-suggest" class="term-suggest" role="listbox" hidden></div>
+            <!-- Nivel de esfuerzo y búsqueda web de la próxima tarea (Shift+Tab cambia el nivel) -->
+            <div id="term-controls" class="term-controls" hidden>
+              <div id="term-effort" class="term-effort" role="radiogroup"></div>
+              <button type="button" id="term-web" class="term-web" aria-pressed="true"><span class="term-web-icon" aria-hidden="true">🌐</span><span class="term-web-label">Web</span></button>
+              <span id="term-effort-info" class="term-effort-info"></span>
+            </div>
             <div class="term-hints">
               <span id="term-hint-left" data-i18n="term_hint">/ comandos · ↑ historial · Shift+Enter nueva línea</span>
               <span id="term-hint-right" class="term-cwd"></span>
