@@ -54,7 +54,9 @@ const Announcements = {
     this.checked = true;
     try {
       const data = await api("/announcements");
-      this.items = (data && data.items) || [];
+      // Solo lo que el usuario aún no ha visto (según el servidor y según este navegador)
+      const seenLocal = this.localSeen();
+      this.items = ((data && data.items) || []).filter((item) => item && item.unseen !== false && !seenLocal.has(String(item.id)));
       if (!this.items.length) return;
       // Las actualizaciones primero, luego los avisos por gravedad
       const weight = { critical: 0, warning: 1, success: 2, info: 3 };
@@ -83,12 +85,40 @@ const Announcements = {
     const overlay = this.ensureModal();
     this.render();
     if (!Modal.isOpen("announce-modal")) Modal.open(overlay.id, { onClose: () => this.markSeen() });
+    // Se marca como visto en cuanto aparece: aunque recargue o cierre la pestaña, no vuelve a salir
+    this.markSeen();
+  },
+
+  /** Clave de localStorage por usuario (cada cuenta tiene su propia lista de vistos) */
+  storageKey() {
+    const id = (App.profile && App.profile.id) || "anon";
+    return `pedus_ann_seen_${id}`;
+  },
+
+  /** IDs ya vistos en este navegador */
+  localSeen() {
+    try {
+      const list = JSON.parse(localStorage.getItem(this.storageKey()) || "[]");
+      return new Set(Array.isArray(list) ? list.map(String) : []);
+    } catch (_) {
+      return new Set();
+    }
+  },
+
+  /** Guarda en este navegador los IDs mostrados (máximo 200, los más recientes) */
+  rememberLocal(ids) {
+    try {
+      const seen = [...this.localSeen()];
+      ids.forEach((id) => { if (id && !seen.includes(String(id))) seen.push(String(id)); });
+      localStorage.setItem(this.storageKey(), JSON.stringify(seen.slice(-200)));
+    } catch (_) { /* almacenamiento lleno o bloqueado: queda el registro del servidor */ }
   },
 
   async markSeen() {
     if (this.markedSeen) return;
     this.markedSeen = true;
-    try { await api("/announcements/seen", { method: "POST" }); } catch (_) { /* se volverán a mostrar */ }
+    this.rememberLocal(this.items.map((item) => item.id));
+    try { await api("/announcements/seen", { method: "POST" }); } catch (_) { /* queda guardado en este navegador */ }
   },
 
   render() {
