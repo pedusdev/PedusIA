@@ -78,6 +78,18 @@ async def public_config():
         "max_upload_mb": settings.MAX_UPLOAD_BYTES // (1024 * 1024),
         "vision_enabled": settings.VISION_ENABLED and bool(settings.MODEL_CHAIN_VISION),
         "max_attachments": settings.MAX_ATTACHMENTS,
+        # PedusNotes (plan gratis con límite moderado; MAX tiene más margen)
+        "notes_enabled": settings.NOTES_ENABLED,
+        "notes_limits": {
+            "daily": settings.NOTES_DAILY_LIMIT,
+            "daily_max": settings.NOTES_DAILY_LIMIT_MAX,
+            "notebooks": settings.NOTES_MAX_NOTEBOOKS,
+            "notebooks_max": settings.NOTES_MAX_NOTEBOOKS_MAX,
+            "sources": settings.NOTES_MAX_SOURCES,
+            "sources_max": settings.NOTES_MAX_SOURCES_MAX,
+        },
+        "announcements_enabled": settings.ANNOUNCEMENTS_ENABLED,
+        "moderation_enabled": settings.MODERATION_ENABLED,
         # Solo los modelos públicos: los Labs (admin/owner) llegan en el perfil
         "models": public_catalog(False),
         "configured": not settings.missing_required(),

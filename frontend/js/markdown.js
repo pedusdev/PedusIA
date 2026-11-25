@@ -96,6 +96,8 @@ const Markdown = {
       button.dataset.action = "copy-code";
       button.innerHTML = `${Icons.copy}<span>${this.escape(t("copy_code"))}</span>`;
       header.append(label, button);
+      // Vista previa en vivo (HTML, SVG, CSS, JS) cuando el bloque ya está completo
+      if (highlight && typeof Preview !== "undefined") Preview.addButton(header, lang);
       pre.replaceWith(wrapper);
       wrapper.append(header, pre);
     });

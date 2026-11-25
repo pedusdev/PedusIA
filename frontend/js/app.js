@@ -29,11 +29,15 @@ const App = {
   section: "chat",
 
   showSection(name) {
-    this.section = name === "code" ? "code" : "chat";
+    this.section = ["code", "notes"].includes(name) ? name : "chat";
     $("#chat-area").hidden = this.section !== "chat";
     $("#code-area").hidden = this.section !== "code";
+    const notes = $("#notes-area");
+    if (notes) notes.hidden = this.section !== "notes";
     $("#peduscode-btn").classList.toggle("active", this.section === "code");
-    if (this.section === "code") Sidebar.setActive(null);
+    const notesBtn = $("#pedusnotes-btn");
+    if (notesBtn) notesBtn.classList.toggle("active", this.section === "notes");
+    if (this.section !== "chat") Sidebar.setActive(null);
   },
 
   hideSplash() {
@@ -65,7 +69,10 @@ const App = {
       ModelSelector.setInitial();
       await Sidebar.load();
       if (location.hash === "#/code") PedusCode.open();
+      else if (location.hash.startsWith("#/notes") && typeof PedusNotes !== "undefined") PedusNotes.open();
       else Chat.openFromHash();
+      // Avisos y novedades: se muestran nada más entrar
+      if (typeof Announcements !== "undefined") Announcements.check();
     } catch (error) {
       if (error.code === "banned" || error.status === 401) return;
       this.showView("auth");
@@ -79,6 +86,8 @@ const App = {
     this.user = null;
     this.profile = null;
     PedusCode.reset();
+    if (typeof PedusNotes !== "undefined") PedusNotes.reset();
+    if (typeof Announcements !== "undefined") Announcements.reset();
     this.showSection("chat");
     Chat.reset();
     Sidebar.clear();
@@ -126,6 +135,7 @@ const App = {
     ModelSelector.render();
     Chat.updateGreeting();
     PedusCode.renderAccess();
+    if (typeof PedusNotes !== "undefined") PedusNotes.renderAccess();
     Reasoning.render();
     Skills.renderAccess();
   },
@@ -603,7 +613,9 @@ function setupShortcuts() {
       Sidebar.toggle();
     } else if (mod && (key === "/" || event.code === "Slash")) {
       event.preventDefault();
-      $(App.section === "code" ? "#term-input" : "#message-input").focus();
+      const target = { code: "#term-input", notes: "#notes-chat-input" }[App.section] || "#message-input";
+      const field = $(target);
+      if (field) field.focus();
     }
   });
 }

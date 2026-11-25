@@ -14,6 +14,7 @@ from middleware.auth_middleware import (
     CurrentUser,
     code_usage,
     get_current_user,
+    notes_usage,
     require_admin,
     search_usage,
     ultra_usage,
@@ -50,6 +51,7 @@ def serialize_profile(profile: dict) -> dict:
     data["code"] = {**code_usage(profile), "resets_at": next_reset_iso()}
     data["ultramax"] = {**ultramax_usage(profile), "resets_at": next_reset_iso()}
     data["search"] = {**search_usage(profile), "resets_at": next_reset_iso()}
+    data["notes"] = {**notes_usage(profile), "resets_at": next_reset_iso()}
     # Modelos Labs (de prueba, solo admin y owner): el frontend solo los muestra si vienen aquí
     is_admin = profile.get("role") in ("admin", "owner")
     data["labs"] = [m for m in public_catalog(is_admin) if m["labs"]]
@@ -259,13 +261,16 @@ async def admin_reset_limits(user_id: UUID, actor: CurrentUser = Depends(require
         "last_ultramax_reset": today_utc(),
         "daily_search_requests": 0,
         "last_search_reset": today_utc(),
+        "daily_notes_actions": 0,
+        "last_notes_reset": today_utc(),
     }
     new_columns = ("daily_code_runs", "last_code_reset", "daily_ultramax_runs", "last_ultramax_reset",
-                   "daily_search_requests", "last_search_reset")
+                   "daily_search_requests", "last_search_reset", "daily_notes_actions", "last_notes_reset")
     # Base de datos sin las columnas nuevas (schema.sql antiguo): ir quitando las que falten
     fallbacks = [
         changes,
-        {k: v for k, v in changes.items() if "search" not in k},
+        {k: v for k, v in changes.items() if "notes" not in k},
+        {k: v for k, v in changes.items() if "search" not in k and "notes" not in k},
         {"daily_405b_requests": 0, "last_405b_reset": today_utc()},
     ]
     rows = None

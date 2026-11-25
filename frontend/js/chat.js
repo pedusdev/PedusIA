@@ -630,7 +630,9 @@ const Chat = {
       // El backend rechazó la petición antes de guardar nada: deshacer en la UI
       if (userMsg) {
         this.removeMessage(userMsg);
-        if (restore) {
+        // Un mensaje borrado por la moderación NO se devuelve al cuadro de texto
+        const blocked = error.code === "moderated" || error.code === "banned";
+        if (restore && !blocked) {
           $("#message-input").value = restore.text;
           this.autoResize();
           if (restore.files && restore.files.length) Files.setPending(restore.files);
@@ -687,6 +689,9 @@ const Chat = {
       return;
     }
     switch (event.type) {
+      case "moderation":
+        this.showModeration(event);
+        break;
       case "start":
         if (userMsg && event.user_message_id) {
           userMsg.id = event.user_message_id;
@@ -855,8 +860,45 @@ const Chat = {
       ModelSelector.select("pedus-gpt-2", { silent: true });
       return;
     }
+    if (error.code === "moderated") {
+      this.showModeration({ ...((error.data && error.data.moderation) || {}), action: "block" });
+      return;
+    }
+    // "banned": api() ya ha mostrado la pantalla de cuenta suspendida
     if (error.code === "banned" || error.status === 401) return;
     toast(errorMessage(error), "error");
+  },
+
+  /**
+   * Resultado de la moderación automática:
+   *  - support: mensaje de apoyo con teléfonos de ayuda (nunca castiga)
+   *  - warn: aviso suave (la respuesta sigue)
+   *  - block: el mensaje se ha borrado; se avisa de cuántos avisos quedan antes de suspender
+   */
+  showModeration(info = {}) {
+    const action = info.action || "warn";
+    if (action === "support") {
+      dialog({
+        icon: "💙",
+        title: t("mod_support_title"),
+        text: `${t("mod_support_text")}\n\n${info.helplines || t("mod_support_lines")}`,
+        confirmText: t("mod_support_ok"),
+        hideCancel: true,
+      });
+      return;
+    }
+    if (action === "warn") {
+      toast(t("mod_warn_toast"), "warning", 6000);
+      return;
+    }
+    const strikes = Number(info.strikes) || 0;
+    const banAt = Number(info.ban_at) || 3;
+    const left = Math.max(0, banAt - strikes);
+    const category = info.category ? t(`mod_cat_${info.category}`) : "";
+    let text = t("mod_block_text");
+    if (category && !category.startsWith("mod_cat_")) text += `\n\n${t("mod_block_category", { category })}`;
+    if (strikes > 0) text += `\n\n${left > 0 ? t("mod_block_strikes", { n: strikes, max: banAt, left }) : t("mod_block_last")}`;
+    dialog({ icon: "🛑", title: t("mod_block_title"), text, confirmText: t("understood"), hideCancel: true });
   },
 
   async generateTitle(conversationId, text) {

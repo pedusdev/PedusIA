@@ -57,7 +57,7 @@ from services.skills_service import (
     load_skills_content,
     route_skills,
 )
-from services import search_service, vision_service
+from services import moderation_service, search_service, vision_service
 from services.supabase_service import SupabaseError, supabase
 from utils.helpers import IMAGE_TYPES, APIError, clean_text, sse, truncate_words
 from utils.system_prompts import (
@@ -517,6 +517,17 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
         if not text and not file_rows:
             raise APIError(400, "empty_message", "Escribe un mensaje.")
 
+    # Moderación automática: puede avisar, borrar el mensaje (no se guarda ni llega a la IA)
+    # o suspender la cuenta. Las autolesiones se responden con apoyo, nunca con castigos.
+    verdict = moderation_service.Verdict()
+    if text and not body.regenerate:
+        verdict = await moderation_service.moderate(user, text, source="chat")
+    safety_block = ""
+    if verdict.action == "support":
+        safety_block = moderation_service.support_block()
+    elif verdict.action == "warn":
+        safety_block = moderation_service.warn_block()
+
     # 1-2. Permisos del modelo, límite diario de ULTRA y de UltraMAX
     ultra_info = await consume_ultra_request(user) if body.model == ULTRA_MODEL else None
     ultramax_info = None
@@ -639,6 +650,8 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
             "type": "start", "user_message_id": user_message_id, "model": body.model, "ultra": ultra_info,
             "ultramax": ultramax_info, "think": bool(effort_key), "effort": effort_key,
         })
+        if verdict.action in ("warn", "support"):
+            yield sse({"type": "moderation", **verdict.public()})
         last_ping = time.monotonic()
         try:
             # Skills: las elegidas a mano o las que el selector considere útiles
@@ -652,6 +665,8 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
                 auto_chosen = bool(chosen_ids)
             skills = await load_skills_content(user.id, chosen_ids) if chosen_ids else []
             skills_block = build_skills_block(skills)
+            if safety_block:
+                skills_block = f"{skills_block}\n\n{safety_block}".strip()
             if skills:
                 used_skills.extend(
                     {"name": s["name"], "title": s.get("title") or s["name"], "emoji": s.get("emoji") or "🧩"}

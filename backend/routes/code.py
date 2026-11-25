@@ -30,7 +30,7 @@ from middleware.rate_limiter import (
     refund_code_run,
     refund_search_request,
 )
-from services import search_service
+from services import moderation_service, search_service
 from services.groq_service import GroqError
 from services.peduscode_service import (
     PLANNER_EFFORT_NOTES,
@@ -104,6 +104,8 @@ async def code_run(body: CodeRunRequest, user: CurrentUser = Depends(get_current
     task = clean_text(body.task, MAX_TASK_CHARS)
     if len(task) < 3:
         raise APIError(400, "empty_task", "Describe qué quieres que haga PedusCode.")
+    # Moderación automática de la tarea (malware, hackeo de cuentas...): puede borrarla o suspender
+    await moderation_service.moderate(user, task, source="code")
 
     # Archivos enviados por el navegador (solo rutas seguras, nunca secretos)
     files: dict[str, str] = {}

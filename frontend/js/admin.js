@@ -38,6 +38,7 @@ const Admin = {
     this.loadStats();
     this.loadUsers();
     Feedback.refreshAdminCount();
+    if (typeof ModerationAdmin !== "undefined") ModerationAdmin.refreshCount();
   },
 
   /* ------------------------------------------------------------------ */

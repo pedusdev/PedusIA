@@ -44,6 +44,10 @@ alter table public.profiles add column if not exists last_seen_at timestamptz de
 -- Contador diario de PedusCode (agente de código, Plan MAX)
 alter table public.profiles add column if not exists daily_code_runs integer default 0;
 alter table public.profiles add column if not exists last_code_reset date default ((now() at time zone 'utc')::date);
+-- PedusNotes (acciones de IA al día) y avisos/actualizaciones vistos
+alter table public.profiles add column if not exists daily_notes_actions integer default 0;
+alter table public.profiles add column if not exists last_notes_reset date default ((now() at time zone 'utc')::date);
+alter table public.profiles add column if not exists announcements_seen_at timestamptz default null;
 -- Contador diario del esfuerzo UltraMAX (borrador + revisión + respuesta final)
 alter table public.profiles add column if not exists daily_ultramax_runs integer default 0;
 alter table public.profiles add column if not exists last_ultramax_reset date default ((now() at time zone 'utc')::date);
@@ -190,6 +194,8 @@ begin
         new.last_ultramax_reset := old.last_ultramax_reset;
         new.daily_search_requests := old.daily_search_requests;
         new.last_search_reset := old.last_search_reset;
+        new.daily_notes_actions := old.daily_notes_actions;
+        new.last_notes_reset := old.last_notes_reset;
         new.email := old.email;
         new.id := old.id;
     end if;
@@ -587,6 +593,150 @@ grant execute on function public.refund_search_request(uuid) to service_role;
 -- No es imprescindible: el backend ya reinicia el contador al detectar un día nuevo.
 -- Activa la extensión pg_cron en Database → Extensions y descomenta:
 -- select cron.schedule('reset-405b-daily', '0 0 * * *', $$select public.reset_daily_405b_requests();$$);
+
+-- =====================================================================
+-- PEDUSNOTES · MODERACIÓN AUTOMÁTICA · AVISOS Y ACTUALIZACIONES
+-- (se puede ejecutar varias veces: no borra datos)
+-- =====================================================================
+
+-- Cuadernos de estudio
+create table if not exists public.notebooks (
+    id uuid default gen_random_uuid() primary key,
+    user_id uuid not null references public.profiles(id) on delete cascade,
+    title text not null default 'Nuevo cuaderno' check (char_length(title) between 1 and 80),
+    emoji text default '📒' check (emoji is null or char_length(emoji) <= 8),
+    created_at timestamptz default now(),
+    updated_at timestamptz default now()
+);
+
+-- Fuentes de cada cuaderno: documento, texto pegado o página web (solo el texto extraído)
+create table if not exists public.notebook_sources (
+    id uuid default gen_random_uuid() primary key,
+    notebook_id uuid not null references public.notebooks(id) on delete cascade,
+    user_id uuid not null references public.profiles(id) on delete cascade,
+    kind text not null check (kind in ('file', 'text', 'url')),
+    title text not null check (char_length(title) between 1 and 200),
+    url text check (url is null or char_length(url) <= 2000),
+    content text not null default '',
+    chars integer not null default 0,
+    created_at timestamptz default now()
+);
+
+-- Resultados de la IA (el último de cada tipo) y el chat con el tutor
+create table if not exists public.notebook_outputs (
+    id uuid default gen_random_uuid() primary key,
+    notebook_id uuid not null references public.notebooks(id) on delete cascade,
+    user_id uuid not null references public.profiles(id) on delete cascade,
+    kind text not null check (kind in ('summary', 'quiz', 'flashcards', 'questions', 'tutor')),
+    data jsonb not null default '{}'::jsonb,
+    created_at timestamptz default now(),
+    updated_at timestamptz default now()
+);
+
+-- Eventos de la moderación automática (los revisan admin y owner)
+create table if not exists public.moderation_events (
+    id uuid default gen_random_uuid() primary key,
+    user_id uuid references public.profiles(id) on delete set null,
+    user_email text,
+    source text not null default 'chat' check (source in ('chat', 'notes', 'code')),
+    category text not null default 'other',
+    severity smallint not null default 0 check (severity between 0 and 3),
+    action text not null check (action in ('warn', 'block', 'ban', 'support')),
+    points smallint not null default 0,
+    excerpt text check (excerpt is null or char_length(excerpt) <= 300),
+    reason text check (reason is null or char_length(reason) <= 300),
+    detector text default 'local',
+    reviewed boolean not null default false,
+    created_at timestamptz default now()
+);
+
+-- Avisos (admin/owner) y actualizaciones (solo owner)
+create table if not exists public.announcements (
+    id uuid default gen_random_uuid() primary key,
+    kind text not null default 'notice' check (kind in ('notice', 'update')),
+    level text not null default 'info' check (level in ('info', 'success', 'warning', 'critical')),
+    title text not null check (char_length(title) between 3 and 120),
+    body text not null default '' check (char_length(body) <= 4000),
+    version text check (version is null or char_length(version) <= 30),
+    items jsonb not null default '[]'::jsonb,           -- novedades: [{emoji, title, text, action}]
+    action text check (action is null or char_length(action) <= 300),   -- botón "Probar"
+    action_label text check (action_label is null or char_length(action_label) <= 40),
+    published boolean not null default true,
+    pinned boolean not null default false,
+    expires_at timestamptz default null,
+    created_by uuid references public.profiles(id) on delete set null,
+    created_by_name text,
+    created_at timestamptz default now(),
+    updated_at timestamptz default now()
+);
+
+create index if not exists idx_notebooks_user on public.notebooks (user_id, updated_at desc);
+create index if not exists idx_notebook_sources_nb on public.notebook_sources (notebook_id, created_at);
+create index if not exists idx_notebook_outputs_nb on public.notebook_outputs (notebook_id, kind);
+create index if not exists idx_moderation_user on public.moderation_events (user_id, created_at desc);
+create index if not exists idx_moderation_created on public.moderation_events (created_at desc);
+create index if not exists idx_announcements_created on public.announcements (created_at desc);
+
+-- Permisos: solo el backend (service_role). El navegador nunca lee estas tablas.
+grant select, insert, update, delete on table
+    public.notebooks, public.notebook_sources, public.notebook_outputs, public.moderation_events, public.announcements
+    to service_role;
+revoke all on table
+    public.notebooks, public.notebook_sources, public.notebook_outputs, public.moderation_events, public.announcements
+    from anon, authenticated;
+alter table public.notebooks enable row level security;
+alter table public.notebook_sources enable row level security;
+alter table public.notebook_outputs enable row level security;
+alter table public.moderation_events enable row level security;
+alter table public.announcements enable row level security;
+
+-- Límite diario de PedusNotes (incremento atómico, reinicio a las 00:00 UTC)
+create or replace function public.consume_notes_action(p_user_id uuid, p_limit integer)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    v_today date := (now() at time zone 'utc')::date;
+    v_count integer;
+begin
+    update public.profiles
+    set daily_notes_actions = case
+            when last_notes_reset is null or last_notes_reset < v_today then 1
+            else coalesce(daily_notes_actions, 0) + 1
+        end,
+        last_notes_reset = v_today
+    where id = p_user_id
+      and (last_notes_reset is null or last_notes_reset < v_today or coalesce(daily_notes_actions, 0) < p_limit)
+    returning daily_notes_actions into v_count;
+
+    if not found then
+        return -1;
+    end if;
+    return v_count;
+end;
+$$;
+
+-- Devuelve una acción (si la IA falló y no se generó nada)
+create or replace function public.refund_notes_action(p_user_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+    update public.profiles
+    set daily_notes_actions = greatest(coalesce(daily_notes_actions, 0) - 1, 0)
+    where id = p_user_id
+      and last_notes_reset = (now() at time zone 'utc')::date;
+end;
+$$;
+
+revoke execute on function public.consume_notes_action(uuid, integer) from public, anon, authenticated;
+revoke execute on function public.refund_notes_action(uuid) from public, anon, authenticated;
+grant execute on function public.consume_notes_action(uuid, integer) to service_role;
+grant execute on function public.refund_notes_action(uuid) to service_role;
 
 -- ---------------------------------------------------------------------
 -- STORAGE: buckets para avatares y archivos del chat

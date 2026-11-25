@@ -190,11 +190,19 @@
         <kbd class="kbd">⌃⇧N</kbd>
       </button>
 
-      <button type="button" id="peduscode-btn" class="sidebar-link peduscode-link">
-        <span data-icon="code"></span>
-        <span>PedusCode</span>
-        <span class="badge badge-gold badge-xs">MAX</span>
-      </button>
+      <!-- Herramientas: PedusCode (MAX) y PedusNotes (gratis), mismo tamaño compacto -->
+      <div class="sidebar-tools">
+        <button type="button" id="peduscode-btn" class="sidebar-link peduscode-link tool-link">
+          <span data-icon="code"></span>
+          <span>PedusCode</span>
+          <span class="badge badge-gold badge-xs">MAX</span>
+        </button>
+        <button type="button" id="pedusnotes-btn" class="sidebar-link pedusnotes-link tool-link">
+          <span data-icon="book"></span>
+          <span>PedusNotes</span>
+          <span class="badge badge-new badge-xs" data-i18n="badge_new">NUEVO</span>
+        </button>
+      </div>
 
       <div class="search-box">
         <span data-icon="search"></span>
@@ -320,6 +328,18 @@
       </div>
     </main>
 
+    <!-- PedusNotes: cuadernos de estudio con tutor IA (plan gratis con límite diario) -->
+    <main class="chat-area notes-area" id="notes-area" hidden>
+      <header class="chat-header notes-header">
+        <button type="button" id="notes-menu-btn" class="icon-btn mobile-only" data-icon="menu" data-i18n-title="menu"></button>
+        <button type="button" id="notes-sidebar-btn" class="icon-btn desktop-collapsed-only" data-icon="sidebar" data-i18n-title="toggle_sidebar"></button>
+        <button type="button" id="notes-back-btn" class="icon-btn" data-i18n-title="notes_back" title="Volver" hidden><span aria-hidden="true">←</span></button>
+        <h2 id="notes-title" class="chat-title notes-title">PedusNotes</h2>
+        <span id="notes-usage" class="notes-usage" hidden></span>
+      </header>
+      <section id="notes-body" class="notes-body"></section>
+    </main>
+
     <!-- PedusCode: agente de código con 10 IAs en una terminal (solo Plan MAX) -->
     <main class="chat-area code-area" id="code-area" hidden>
       <div class="term-window">
@@ -329,6 +349,9 @@
           <span class="term-lights" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="term-title" class="term-title">pedus@code: ~</span>
           <span id="code-usage" class="term-usage" hidden></span>
+          <!-- Tema de la terminal y ventana flotante real (siempre encima) -->
+          <button type="button" id="term-theme-btn" class="term-tool-btn" data-i18n-title="term_theme_cycle" title="Cambiar tema"><span aria-hidden="true">🎨</span></button>
+          <button type="button" id="term-float-btn" class="term-tool-btn term-float-btn" aria-pressed="false" data-i18n-title="term_float_open" title="Abrir en ventana flotante"><span aria-hidden="true">⧉</span><span class="term-float-label" data-i18n="term_float_short">Flotante</span></button>
         </div>
 
         <div id="term-body" class="term-body">
@@ -336,8 +359,12 @@
           <div id="term-status" class="term-status" hidden></div>
           <div id="term-prompt" class="term-prompt">
             <div class="term-prompt-box">
-              <span class="term-caret" aria-hidden="true">&gt;</span>
-              <textarea id="term-input" class="term-input" rows="1" spellcheck="false" autocomplete="off" maxlength="4000" aria-label="PedusCode" data-i18n-placeholder="term_placeholder"></textarea>
+              <span id="term-ps1" class="term-ps1" aria-hidden="true"><span class="ps1-user">user</span><span class="ps1-at">@</span><span class="ps1-host">pedusgpt</span> <span class="ps1-path">~</span><span class="ps1-dollar"> $</span></span>
+              <div class="term-input-wrap">
+                <!-- Espejo del texto con cursor de bloque parpadeante (decorativo) -->
+                <div id="term-input-mirror" class="term-input-mirror" aria-hidden="true"></div>
+                <textarea id="term-input" class="term-input" rows="1" spellcheck="false" autocomplete="off" maxlength="4000" aria-label="PedusCode" data-i18n-placeholder="term_placeholder"></textarea>
+              </div>
             </div>
             <div id="term-suggest" class="term-suggest" role="listbox" hidden></div>
             <!-- Nivel de esfuerzo y búsqueda web de la próxima tarea (Shift+Tab cambia el nivel) -->
@@ -538,6 +565,12 @@
       <header class="modal-header">
         <h2 id="admin-title"><span data-icon="shield"></span> <span data-i18n="admin_panel">Panel de administración</span></h2>
         <div class="modal-header-actions">
+          <button type="button" id="admin-announce-btn" class="btn btn-secondary btn-sm">
+            <span data-icon="megaphone"></span><span data-i18n="ann_admin_open">Avisos</span>
+          </button>
+          <button type="button" id="admin-moderation-btn" class="btn btn-secondary btn-sm">
+            <span data-icon="shield"></span><span data-i18n="mod_admin_open">Moderación</span><span id="admin-moderation-count" class="fb-count" hidden>0</span>
+          </button>
           <button type="button" id="admin-feedback-btn" class="btn btn-secondary btn-sm">
             <span data-icon="inbox"></span><span data-i18n="fb_admin_open">Sugerencias</span><span id="admin-feedback-count" class="fb-count" hidden>0</span>
           </button>
@@ -610,6 +643,38 @@
     </div>
   </div>
 
+  <!-- MODAL: vista previa en vivo del código (iframe aislado en /preview) -->
+  <div id="preview-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="preview-title-text" hidden>
+    <div class="modal modal-xl modal-preview">
+      <header class="modal-header preview-header">
+        <h2><span data-icon="eye"></span> <span id="preview-title-text" data-i18n="preview_title_html">Vista previa</span></h2>
+        <div class="preview-tools">
+          <div class="preview-devices" role="group" data-i18n-aria="preview_device">
+            <button type="button" data-device="desktop" class="active" data-i18n-title="preview_desktop" title="Escritorio">🖥️</button>
+            <button type="button" data-device="tablet" data-i18n-title="preview_tablet" title="Tablet">📱</button>
+            <button type="button" data-device="mobile" data-i18n-title="preview_mobile" title="Móvil">📲</button>
+          </div>
+          <button type="button" id="preview-console-toggle" class="icon-btn preview-console-btn" data-i18n-title="preview_console" title="Consola"><span aria-hidden="true">&gt;_</span><span id="preview-console-count" class="preview-console-count" hidden></span></button>
+          <button type="button" id="preview-reload" class="icon-btn" data-icon="refresh" data-i18n-title="preview_reload"></button>
+          <button type="button" id="preview-download" class="icon-btn" data-icon="download" data-i18n-title="preview_download"></button>
+          <button type="button" id="preview-full" class="icon-btn" data-i18n-title="preview_fullscreen" title="Pantalla completa"><span aria-hidden="true">⤢</span></button>
+          <button type="button" class="icon-btn" data-close data-icon="x" data-i18n-title="close"></button>
+        </div>
+      </header>
+      <div class="preview-stage">
+        <div id="preview-frame-wrap" class="preview-frame-wrap" data-device="desktop"></div>
+      </div>
+      <div id="preview-console" class="preview-console" hidden>
+        <div class="preview-console-head">
+          <span data-i18n="preview_console">Consola</span>
+          <button type="button" id="preview-console-clear" class="btn btn-ghost btn-sm" data-i18n="preview_clear">Limpiar</button>
+        </div>
+        <div id="preview-console-list" class="preview-console-list" role="log"></div>
+      </div>
+      <p class="preview-safe-note" data-i18n="preview_safe_note">El código se ejecuta aislado: no puede acceder a tu cuenta.</p>
+    </div>
+  </div>
+
   <!-- MODAL: diálogo genérico (confirmar / pedir texto / aviso) -->
   <div id="dialog-modal" class="modal-overlay" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" hidden>
     <div class="modal modal-sm">
@@ -640,8 +705,10 @@
   <!-- PedusGPT -->
   <script defer src="/js/icons.js"></script>
   <script defer src="/js/i18n.js"></script>
+  <script defer src="/js/i18n-v3.js"></script>
   <script defer src="/js/themes.js"></script>
   <script defer src="/js/markdown.js"></script>
+  <script defer src="/js/preview.js"></script>
   <script defer src="/js/app.js"></script>
   <script defer src="/js/auth.js"></script>
   <script defer src="/js/sidebar.js"></script>
@@ -656,5 +723,8 @@
   <script defer src="/js/admin.js"></script>
   <script defer src="/js/feedback.js"></script>
   <script defer src="/js/peduscode.js"></script>
+  <script defer src="/js/notes.js"></script>
+  <script defer src="/js/announcements.js"></script>
+  <script defer src="/js/moderation-admin.js"></script>
 </body>
 </html>

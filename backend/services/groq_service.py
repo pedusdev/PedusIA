@@ -35,7 +35,9 @@ logger = logging.getLogger("pedusia.groq")
 # --------------------------------------------------------------------------
 # Proveedores y claves
 # --------------------------------------------------------------------------
-PROVIDER_PREFIXES = ("groq", "mistral", "nvidia")
+PROVIDER_PREFIXES = ("groq", "mistral", "nvidia", "gemini", "cf", "openrouter", "github")
+# Proveedores extra compatibles con la API de OpenAI (sin parámetros especiales de razonamiento)
+EXTRA_PROVIDERS = ("gemini", "cf", "openrouter", "github")
 # Sufijo interno que indica qué clave usar: "openai/gpt-oss-120b#1" = segunda clave de Groq
 KEY_SEP = "#"
 
@@ -72,7 +74,27 @@ def provider_keys(name: str) -> list[str]:
         return list(settings.MISTRAL_API_KEYS)
     if name == "nvidia":
         return list(settings.NVIDIA_API_KEYS)
+    if name == "gemini":
+        return list(settings.GEMINI_API_KEYS)
+    if name == "cf":
+        # Cloudflare necesita también el ID de cuenta (va en la URL)
+        return list(settings.CLOUDFLARE_API_KEYS) if settings.CLOUDFLARE_BASE_URL else []
+    if name == "openrouter":
+        return list(settings.OPENROUTER_API_KEYS)
+    if name == "github":
+        return list(settings.GITHUB_MODELS_KEYS)
     return list(settings.GROQ_API_KEYS)
+
+
+# Datos de los proveedores extra: (etiqueta, URL base, tokens por minuto aproximados)
+def _extra_provider_info(name: str) -> tuple[str, str, int]:
+    if name == "gemini":
+        return "Gemini", settings.GEMINI_BASE_URL, 250000
+    if name == "cf":
+        return "Cloudflare", settings.CLOUDFLARE_BASE_URL, 60000
+    if name == "openrouter":
+        return "OpenRouter", settings.OPENROUTER_BASE_URL, 60000
+    return "GitHub Models", settings.GITHUB_MODELS_BASE_URL, 30000
 
 
 def get_provider(name: str, key_index: int = 0) -> Provider:
@@ -86,6 +108,9 @@ def get_provider(name: str, key_index: int = 0) -> Provider:
     if name == "nvidia":
         return Provider("nvidia", "NVIDIA", settings.NVIDIA_BASE_URL, key, settings.NVIDIA_TPM_LIMIT,
                         index, max(1, len(keys)))
+    if name in EXTRA_PROVIDERS:
+        label, base_url, tpm = _extra_provider_info(name)
+        return Provider(name, label, base_url, key if base_url else "", tpm, index, max(1, len(keys)))
     return Provider("groq", "Groq", settings.GROQ_BASE_URL, key, settings.GROQ_TPM_LIMIT, index, max(1, len(keys)))
 
 
@@ -307,6 +332,9 @@ def is_reasoning_model(model_ref: str) -> bool:
         return _mistral_reasoning(name)
     if provider == "nvidia":
         return _nvidia_reasoning(name)
+    if provider in EXTRA_PROVIDERS:
+        # Los proveedores de respaldo se usan sin razonamiento visible
+        return False
     return name.startswith(("openai/gpt-oss", "qwen/qwen3", "minimaxai/", "meta-models/muse"))
 
 
@@ -594,6 +622,16 @@ def _build_payload(
         return payload
     if provider == "nvidia":
         return _nvidia_payload(model_id, messages, stream, max_tokens, effort, show_reasoning, deep)
+    if provider in EXTRA_PROVIDERS:
+        # Gemini, Cloudflare, OpenRouter y GitHub Models: API de OpenAI estándar.
+        # Las instrucciones de sistema se unen al principio (algunos no las aceptan en medio).
+        return {
+            "model": model_id,
+            "messages": mistral_messages(messages),
+            "stream": stream,
+            "temperature": settings.TEMPERATURE,
+            "max_tokens": max_tokens,
+        }
     payload = {
         "model": model_id,
         "messages": messages,

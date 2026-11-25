@@ -397,6 +397,65 @@ Con `WEB_SEARCH_MODE=always` (por defecto) PedusGPT **busca en internet en cada 
 
 ---
 
+## 🪟 PedusCode v3: terminal flotante "siempre encima"
+
+- El botón **⧉ Flotante** (o el comando `/flotante`) saca el terminal a una **ventana real del sistema que se queda encima de todas** (Document Picture-in-Picture; Chrome y Edge 116+). En navegadores sin soporte se abre una ventana emergente normal.
+- Arranque realista con líneas de *boot*, prompt `usuario@pedusgpt ~/carpeta (main) $` y cursor de bloque parpadeante.
+- Comandos de shell **de solo lectura** sobre la carpeta abierta: `ls`, `cd`, `cat`, `pwd`, `tree`, `whoami`, `echo`, `date`, `history`, `clear` y `pedusfetch`. Autocompletado con **Tab**, búsqueda en el historial con **Ctrl+R**.
+- Temas: Pedus oscuro, Dracula, Matrix, Ámbar retro y CRT (`/tema` o botón 🎨).
+
+## 📒 PedusNotes (plan gratis)
+
+Cuadernos de estudio: el alumno añade **documentos (PDF, TXT, MD, CSV), texto pegado o páginas web** y la IA actúa de profesor particular usando **solo sus fuentes**:
+
+| Herramienta | Qué hace |
+|---|---|
+| 💬 Tutor | Responde dudas paso a paso (streaming) |
+| 📝 Resumen | Corto, medio o largo, con conceptos clave |
+| ✅ Test | Tipo examen, 4 opciones, corrección y explicación |
+| 🃏 Tarjetas | Flashcards para memorizar |
+| ❓ Preguntas | Abiertas; la IA pone nota y dice qué falta |
+
+Límites por defecto (moderados): **25 acciones de IA/día**, 10 cuadernos y 8 fuentes por cuaderno en el plan gratis (60/día, 30 y 15 en Plan MAX; owner ilimitado). Se cambian con `NOTES_*`. Las URLs pasan un filtro anti-SSRF (sin IPs privadas ni puertos raros).
+
+## 🛡️ Moderación automática
+
+Cada mensaje del chat, de PedusCode y del tutor de PedusNotes pasa por un filtro local rápido y, si hay riesgo, por un clasificador de IA (`gpt-oss-safeguard-20b` de Groq con respaldos).
+
+| Gravedad | Acción |
+|---|---|
+| 0 | Se permite |
+| 1 | Aviso al alumno (la IA responde con cuidado) |
+| 2 | **Se borra el mensaje** (no se guarda ni llega a la IA) + 1 punto |
+| 3 | Se borra + 2 puntos · abuso de menores = **baneo inmediato** |
+
+Con **3 puntos en 30 días** la cuenta se suspende sola (los admins y el owner nunca se banean). Si alguien habla de **hacerse daño nunca se le castiga**: se le muestran teléfonos de ayuda (024 y Fundación ANAR 900 20 20 10). El panel **Admin → 🛡️ Moderación** muestra todos los eventos, contadores, filtros, y permite probar el filtro con un texto.
+
+## 👀 Vista previa en vivo
+
+Los bloques de código `html`, `svg`, `css` y `js` que genera la IA tienen un botón **Vista previa**: se ejecutan en `/preview`, un iframe aislado (sandbox sin acceso a la cuenta, CSP propia) con vistas de escritorio/tablet/móvil, consola, recarga, pantalla completa y descarga en `.html`.
+
+## 📣 Avisos y actualizaciones
+
+- **Avisos**: los crean los admins (nivel info, éxito, importante o crítico, fijado, caducidad).
+- **Actualizaciones**: **solo el owner**. Llevan versión, lista de novedades (emoji, título, texto) y botones **"Probar"** que abren la función (PedusCode, PedusNotes, un modelo, ajustes, un enlace…).
+- Los usuarios ven lo nuevo **nada más entrar**, en una ventana con **"Ver novedades"** y **"Probar ahora"**. Se gestionan en **Admin → 📣 Avisos**.
+
+## 🔁 Proveedores de respaldo gratis
+
+> 📄 Informe completo con ventajas, desventajas, modelos y velocidad: [`PROVEEDORES.md`](PROVEEDORES.md).
+
+Opcionales: si los configuras, se añaden al final de todas las cadenas de modelos (`BACKUP_MODELS`) y solo se usan cuando Groq, Mistral y NVIDIA fallan o están saturados.
+
+| Proveedor | Variable | Límite gratis aprox. | Notas |
+|---|---|---|---|
+| Google Gemini | `GEMINI_API_KEY` | Flash-Lite 15 RPM / 500 al día; Gemma 30 RPM | Sin tarjeta; en el plan gratis los datos se pueden usar para entrenar |
+| Cloudflare Workers AI | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | 10.000 neuronas/día | gpt-oss-120b, Qwen, Gemma, Llama |
+| OpenRouter | `OPENROUTER_API_KEY` | 20 RPM, 50 al día (1.000 si recargas 10 $) | Modelos `:free`; algunos guardan los prompts |
+| GitHub Models | `GITHUB_MODELS_TOKEN` | 50–150 al día, 8K entrada / 4K salida | GPT-4.1 mini y otros |
+
+> ⚠️ Después de esta actualización **vuelve a ejecutar `supabase/schema.sql`** (crea las tablas de PedusNotes, `announcements`, `moderation_events` y las columnas nuevas de `profiles`) y añade las variables nuevas en Render.
+
 ## 💡 Sugerencias y bugs
 
 Botón **«Sugerencias y bugs»** en la barra lateral: el usuario elige *Sugerencia*, *Bug* u *Otro*, escribe título y descripción y puede adjuntar datos técnicos (página, modelo, idioma, tema, tamaño de pantalla, navegador). En **Mis envíos** ve el estado y la respuesta del equipo. Máximo `FEEDBACK_DAILY_LIMIT` (5) al día.

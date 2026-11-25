@@ -219,3 +219,50 @@ async def refund_search_request(user: CurrentUser) -> None:
         await supabase.rpc("refund_search_request", {"p_user_id": user.id})
     except SupabaseError:
         pass
+
+
+async def consume_notes_action(user: CurrentUser) -> dict:
+    """
+    PedusNotes (para todos los planes): NOTES_DAILY_LIMIT acciones de IA al día en el plan gratis
+    y NOTES_DAILY_LIMIT_MAX con Plan MAX/admin. El owner no tiene límite. Reinicio a las 00:00 UTC.
+    """
+    from middleware.auth_middleware import notes_limit_for  # import local: evita ciclos
+
+    limit = notes_limit_for(user.role)
+    if user.is_owner:
+        return {"unlimited": True, "used": 0, "limit": limit, "remaining": None}
+    try:
+        new_count = await supabase.rpc("consume_notes_action", {"p_user_id": user.id, "p_limit": limit})
+    except SupabaseError as error:
+        if "consume_notes_action" in error.message or "PGRST202" in error.message:
+            raise APIError(
+                503, "schema_outdated",
+                "Falta actualizar la base de datos: ejecuta de nuevo supabase/schema.sql en Supabase.",
+            ) from error
+        raise APIError(503, "db_unavailable", "Error al cargar datos. Recarga la página.") from error
+    if new_count is None or int(new_count) < 0:
+        raise APIError(
+            429,
+            "rate_limit",
+            f"Has usado tus {limit} acciones de PedusNotes de hoy. Se restablecerán mañana.",
+            remaining=0,
+            resets_at=next_reset_iso(),
+            limit=limit,
+            feature="notes",
+        )
+    used = int(new_count)
+    return {"unlimited": False, "used": used, "limit": limit, "remaining": max(0, limit - used)}
+
+
+async def refund_notes_action(user: CurrentUser) -> None:
+    """Devuelve una acción de PedusNotes si la IA falló y no se generó nada."""
+    if user.is_owner:
+        return
+    try:
+        await supabase.rpc("refund_notes_action", {"p_user_id": user.id})
+    except SupabaseError:
+        pass
+
+
+notes_limiter = SlidingWindowLimiter(limit=12, window=60)       # acciones de IA de PedusNotes por usuario
+notes_source_limiter = SlidingWindowLimiter(limit=20, window=60)  # fuentes añadidas por usuario

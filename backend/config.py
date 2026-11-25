@@ -11,6 +11,7 @@ ENV_FILE = Path(__file__).resolve().parent / ".env"
 SECRET_NAMES = (
     "GROQ_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY",
     "MISTRAL_API_KEY", "NVIDIA_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "LANGSEARCH_API_KEY",
+    "GEMINI_API_KEY", "CLOUDFLARE_API_TOKEN", "OPENROUTER_API_KEY", "GITHUB_MODELS_TOKEN",
 )
 
 # Variables que ya existían en el sistema ANTES de leer el .env (útil para el diagnóstico:
@@ -114,6 +115,11 @@ def _env_chain(name: str, default: str) -> list[str]:
         if model not in chain:
             chain.append(model)
     return chain or _env_list(name, default)
+
+
+def _with_backups(chain: list[str], backups: list[str]) -> list[str]:
+    """Añade al final de una cadena los modelos de reserva que aún no estén en ella."""
+    return list(chain) + [model for model in backups if model not in chain]
 
 
 def _env_int(name: str, default: int) -> int:
@@ -265,6 +271,79 @@ class Settings:
     NVIDIA_TPM_LIMIT = max(8000, _env_int("NVIDIA_TPM_LIMIT", 60000))
     # Segundos sin recibir nada antes de pasar al siguiente modelo (los modelos gigantes a veces hacen cola)
     NVIDIA_TIMEOUT = max(15, _env_int("NVIDIA_TIMEOUT", 60))
+
+    # --- Proveedores gratis EXTRA (todos opcionales, solo de respaldo al final de las cadenas) ---
+    # Sin clave se saltan solos. Formato de modelo en las cadenas:
+    #   gemini:modelo · cf:@cf/autor/modelo · openrouter:autor/modelo:free · github:autor/modelo
+    # Google AI Studio (Gemini / Gemma): sin tarjeta. ~10-15 peticiones/min y ~500/día en Flash-Lite.
+    GEMINI_API_KEYS = _env_keys("GEMINI_API_KEY")
+    GEMINI_BASE_URL = _env(
+        "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"
+    ).rstrip("/")
+    # Cloudflare Workers AI: 10.000 "neuronas" gratis al día (reinicio 00:00 UTC). Necesita el ID de cuenta.
+    CLOUDFLARE_API_KEYS = _env_keys("CLOUDFLARE_API_TOKEN")
+    CLOUDFLARE_ACCOUNT_ID = _env("CLOUDFLARE_ACCOUNT_ID")
+    CLOUDFLARE_BASE_URL = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1" if CLOUDFLARE_ACCOUNT_ID else ""
+    )
+    # OpenRouter: modelos ":free" (20/min y 50/día en total si nunca has comprado créditos)
+    OPENROUTER_API_KEYS = _env_keys("OPENROUTER_API_KEY")
+    OPENROUTER_BASE_URL = _env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+    # GitHub Models: token personal (PAT) con permiso "models". 50-150 peticiones/día según el modelo.
+    GITHUB_MODELS_KEYS = _env_keys("GITHUB_MODELS_TOKEN")
+    GITHUB_MODELS_BASE_URL = _env("GITHUB_MODELS_BASE_URL", "https://models.github.ai/inference").rstrip("/")
+    # Último recurso de TODAS las cadenas de chat: solo se usan si Groq, Mistral y NVIDIA fallan o
+    # están saturados (y solo los proveedores que tengan clave).
+    BACKUP_MODELS = _env_chain(
+        "BACKUP_MODELS",
+        "gemini:gemini-3.1-flash-lite,cf:@cf/openai/gpt-oss-120b,openrouter:openrouter/free,github:openai/gpt-4.1-mini",
+    )
+    MODEL_CHAIN_BASIC = _with_backups(MODEL_CHAIN_BASIC, BACKUP_MODELS)
+    MODEL_CHAIN_PRO = _with_backups(MODEL_CHAIN_PRO, BACKUP_MODELS)
+    MODEL_CHAIN_ULTRA = _with_backups(MODEL_CHAIN_ULTRA, BACKUP_MODELS)
+    MODEL_CHAIN_TITLE = _with_backups(MODEL_CHAIN_TITLE, BACKUP_MODELS)
+
+    # --- Moderación automática (preguntas muy peligrosas) ---
+    # 1) Filtro local rápido (palabras y frases de riesgo en varios idiomas).
+    # 2) Si hay riesgo, un modelo clasificador lo confirma (gpt-oss-safeguard de Groq u otro).
+    # 3) Según la gravedad: aviso, borrar el mensaje (no se envía a la IA ni se guarda) o baneo.
+    # Las preguntas sobre autolesiones NUNCA se castigan: se responde con apoyo y teléfonos de ayuda.
+    MODERATION_ENABLED = _env("MODERATION_ENABLED", "true").lower() != "false"
+    MODERATION_CHAIN = _env_chain(
+        "MODERATION_MODELS",
+        "openai/gpt-oss-safeguard-20b,openai/gpt-oss-20b,mistral:mistral-small-latest,qwen/qwen3.8-27b",
+    )
+    # Baneo automático: al llegar a este número de infracciones graves en MODERATION_STRIKE_DAYS días
+    MODERATION_AUTO_BAN = _env("MODERATION_AUTO_BAN", "true").lower() != "false"
+    MODERATION_BAN_STRIKES = max(1, _env_int("MODERATION_BAN_STRIKES", 3))
+    MODERATION_STRIKE_DAYS = max(1, _env_int("MODERATION_STRIKE_DAYS", 30))
+    # Teléfonos de ayuda que se muestran si alguien habla de hacerse daño (España por defecto)
+    MODERATION_HELPLINES = _env(
+        "MODERATION_HELPLINES", "024 (atención a la conducta suicida, 24 h) · Fundación ANAR 900 20 20 10 · Emergencias 112"
+    )
+
+    # --- PedusNotes (cuadernos de estudio con tutor IA, disponible en el plan gratis) ---
+    NOTES_ENABLED = _env("NOTES_ENABLED", "true").lower() != "false"
+    # Acciones de IA al día (resúmenes, tests, tarjetas y preguntas al tutor)
+    NOTES_DAILY_LIMIT = max(1, _env_int("NOTES_DAILY_LIMIT", 25))
+    NOTES_DAILY_LIMIT_MAX = max(1, _env_int("NOTES_DAILY_LIMIT_MAX", 60))
+    # Cuadernos por usuario y fuentes por cuaderno (plan gratis / Plan MAX)
+    NOTES_MAX_NOTEBOOKS = max(1, _env_int("NOTES_MAX_NOTEBOOKS", 10))
+    NOTES_MAX_NOTEBOOKS_MAX = max(1, _env_int("NOTES_MAX_NOTEBOOKS_MAX", 30))
+    NOTES_MAX_SOURCES = max(1, _env_int("NOTES_MAX_SOURCES", 8))
+    NOTES_MAX_SOURCES_MAX = max(1, _env_int("NOTES_MAX_SOURCES_MAX", 15))
+    # Caracteres guardados por fuente y caracteres de las fuentes que se envían a la IA en cada acción
+    NOTES_SOURCE_CHARS = max(2000, _env_int("NOTES_SOURCE_CHARS", 60000))
+    NOTES_CONTEXT_CHARS = max(4000, _env_int("NOTES_CONTEXT_CHARS", 18000))
+    NOTES_CHAIN = _env_chain(
+        "NOTES_MODELS",
+        "openai/gpt-oss-120b,mistral:mistral-small-latest,qwen/qwen3.8-27b,openai/gpt-oss-20b,"
+        "nvidia:minimaxai/minimax-m3.1-flash",
+    )
+    NOTES_CHAIN = _with_backups(NOTES_CHAIN, BACKUP_MODELS)
+
+    # --- Avisos y actualizaciones (panel de administración) ---
+    ANNOUNCEMENTS_ENABLED = _env("ANNOUNCEMENTS_ENABLED", "true").lower() != "false"
 
     # --- Búsqueda web (LangSearch, Tavily, Exa, DuckDuckGo y Wikipedia) ---
     # Todas las claves son opcionales: DuckDuckGo y Wikipedia funcionan sin clave.

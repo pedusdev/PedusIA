@@ -252,3 +252,25 @@ def search_usage(profile: dict) -> dict:
         "remaining": None if unlimited else max(0, limit - used),
         "premium": premium_available(),
     }
+
+
+def notes_limit_for(role: str) -> int:
+    """Acciones de IA de PedusNotes al día según el plan."""
+    return settings.NOTES_DAILY_LIMIT_MAX if role in ULTRA_ROLES else settings.NOTES_DAILY_LIMIT
+
+
+def notes_usage(profile: dict) -> dict:
+    """Uso diario de PedusNotes (resúmenes, tests, tarjetas y tutor). Disponible en el plan gratis."""
+    role = profile.get("role", "user")
+    used = profile.get("daily_notes_actions") or 0
+    if str(profile.get("last_notes_reset") or "") < today_utc():
+        used = 0
+    limit = notes_limit_for(role)
+    unlimited = role == "owner"
+    return {
+        "has_access": bool(settings.NOTES_ENABLED),
+        "unlimited": unlimited,
+        "used": used,
+        "limit": limit,
+        "remaining": None if unlimited else max(0, limit - used),
+    }

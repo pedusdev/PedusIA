@@ -67,3 +67,25 @@ services:
         value: "5"
       - key: ENABLE_CSP
         value: "true"
+      # Respaldo gratis opcional (solo se usan si los principales están saturados)
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GITHUB_MODELS_TOKEN
+        sync: false
+      # Moderación automática, PedusNotes y avisos
+      - key: MODERATION_ENABLED
+        value: "true"
+      - key: MODERATION_BAN_STRIKES
+        value: "3"
+      - key: NOTES_ENABLED
+        value: "true"
+      - key: NOTES_DAILY_LIMIT
+        value: "25"
+      - key: ANNOUNCEMENTS_ENABLED
+        value: "true"

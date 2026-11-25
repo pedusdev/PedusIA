@@ -35,6 +35,7 @@ import httpx
 
 from config import settings
 from services.groq_service import (
+    EXTRA_PROVIDERS,
     GroqError,
     ThinkFilter,
     _mistral_reasoning,
@@ -265,6 +266,9 @@ def _int_header(headers: httpx.Headers, name: str) -> int | None:
 def _model_extras(model: str, effort: str | None) -> dict:
     """Parámetros opcionales según el modelo (si el proveedor los rechaza se reintenta sin ellos)."""
     provider, model = split_model(model)
+    if provider in EXTRA_PROVIDERS:
+        # Gemini, Cloudflare, OpenRouter y GitHub: solo parámetros estándar de OpenAI
+        return {}
     if provider == "mistral":
         # Sin razonamiento visible salvo en los esfuerzos altos: los agentes deben devolver el código
         if not _mistral_reasoning(model):
@@ -307,7 +311,7 @@ async def _call_groq(
     use_json = json_mode
     provider = provider_of(model)
     api_model = split_model(model)[1]
-    api_messages = mistral_messages(messages) if provider.name in ("mistral", "nvidia") else messages
+    api_messages = mistral_messages(messages) if provider.name != "groq" else messages
     for attempt in range(3):
         payload = {
             "model": api_model,

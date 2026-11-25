@@ -25,8 +25,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from config import settings
 from middleware.rate_limiter import ip_limiter
-from routes import auth, chat, code, conversations, feedback, files, skills, users
-from services.groq_service import groq_service, model_name, provider_of
+from routes import announcements, auth, chat, code, conversations, feedback, files, moderation, notes, skills, users
+from services.groq_service import EXTRA_PROVIDERS, get_provider, groq_service, model_name, provider_of
 from services.supabase_service import SupabaseError, supabase
 from services import vision_service
 from utils.helpers import APIError
@@ -93,6 +93,9 @@ def _content_security_policy() -> str:
             f"connect-src 'self' https://cdn.jsdelivr.net {supabase_origin} {supabase_ws}".strip(),
             "media-src 'self' blob: data:",
             "worker-src 'self' blob:",
+            # La vista previa de código vive en /preview (mismo origen, iframe aislado con sandbox)
+            "frame-src 'self'",
+            "frame-ancestors 'self'",
             "object-src 'none'",
             "base-uri 'self'",
             f"form-action 'self' {supabase_origin}".strip(),
@@ -553,10 +556,27 @@ if not settings.IS_PRODUCTION:
             "busqueda_web": _diag_search(),
             "registro_y_google": register,
             "sugerencias": feedback_table,
+            "proveedores_extra": {
+                get_provider(name).label: (
+                    f"configurado ({get_provider(name).key_count} clave/s)" if get_provider(name).configured
+                    else "sin clave (opcional)"
+                )
+                for name in EXTRA_PROVIDERS
+            },
+            "moderacion": {
+                "activada": settings.MODERATION_ENABLED,
+                "baneo_automatico": settings.MODERATION_AUTO_BAN,
+                "infracciones_para_baneo": settings.MODERATION_BAN_STRIKES,
+                "clasificador": [m for m in settings.MODERATION_CHAIN if provider_of(m).configured][:1] or "solo filtro local",
+            },
+            "pedusnotes": {
+                "activado": settings.NOTES_ENABLED,
+                "acciones_al_dia": f"{settings.NOTES_DAILY_LIMIT} gratis · {settings.NOTES_DAILY_LIMIT_MAX} Plan MAX",
+            },
         }
 
 
-for module in (auth, chat, conversations, users, files, code, skills, feedback):
+for module in (auth, chat, conversations, users, files, code, skills, feedback, notes, announcements, moderation):
     app.include_router(module.router, prefix=API_PREFIX)
 
 
@@ -643,6 +663,7 @@ async def robots_txt(request: Request):
         "User-agent: *\n"
         "Allow: /\n"
         "Disallow: /api/\n"
+        "Disallow: /preview\n"
         "\n"
         f"Sitemap: {site}/sitemap.xml\n"
     )
@@ -662,6 +683,58 @@ async def sitemap_xml(request: Request):
         "</urlset>\n"
     )
     return Response(body, media_type="application/xml")
+
+
+# --------------------------------------------------------------------------
+# Vista previa en vivo del código del chat (HTML, SVG, JavaScript)
+# Se carga en un <iframe sandbox="allow-scripts"> SIN allow-same-origin: el código del
+# estudiante se ejecuta en un origen opaco y no puede leer la sesión ni las cookies.
+# Tiene su propia CSP (permite scripts en línea y librerías por https) y solo se puede
+# incrustar desde la propia web (frame-ancestors 'self').
+# --------------------------------------------------------------------------
+_PREVIEW_PAGE = """<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>PedusGPT · Vista previa</title>
+<style>html,body{margin:0;height:100%;display:grid;place-items:center;font:14px system-ui,sans-serif;color:#8b929d;background:#fff}</style>
+</head><body><div>Cargando vista previa…</div>
+<script>
+(function () {
+  var done = false;
+  window.addEventListener("message", function (event) {
+    if (done || event.source !== window.parent) return;
+    var data = event.data || {};
+    if (data.type !== "pedus-preview" || typeof data.html !== "string") return;
+    done = true;
+    document.open();
+    document.write(data.html);
+    document.close();
+  });
+  window.parent.postMessage({ type: "pedus-preview-ready" }, "*");
+})();
+</script></body></html>"""
+
+_PREVIEW_CSP = "; ".join([
+    "default-src https: data: blob:",
+    "script-src 'unsafe-inline' 'unsafe-eval' https: blob:",
+    "style-src 'unsafe-inline' https:",
+    "img-src https: data: blob:",
+    "font-src https: data:",
+    "media-src https: data: blob:",
+    "connect-src https:",
+    "frame-src https:",
+    "form-action 'none'",
+    "frame-ancestors 'self'",
+])
+
+
+@app.get("/preview", include_in_schema=False)
+async def code_preview():
+    return HTMLResponse(_PREVIEW_PAGE, headers={
+        "Content-Security-Policy": _PREVIEW_CSP,
+        "Cache-Control": "public, max-age=3600",
+        "X-Robots-Tag": "noindex",
+        "Referrer-Policy": "no-referrer",
+    })
 
 
 @app.get("/favicon.ico", include_in_schema=False)

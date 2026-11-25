@@ -976,6 +976,70 @@ En el **panel de administración 🛡️** pulsa **📥 Sugerencias** (el númer
 
 ---
 
+## 12 septies. Novedades v3: terminal flotante, PedusNotes, moderación, vista previa y avisos
+
+### ⚠️ Antes de nada: actualiza la base de datos
+
+1. Entra en **Supabase → SQL Editor → New query**.
+2. Copia **todo** el archivo `supabase/schema.sql`, pégalo y pulsa **Run**. Se puede ejecutar las veces que quieras: solo crea lo que falta (tablas de PedusNotes, avisos y moderación).
+3. Si Supabase dice "Success. No rows returned", ya está.
+
+> Si te saltas este paso, PedusNotes y los avisos mostrarán el error "Falta actualizar la base de datos".
+
+### 🪟 PedusCode en ventana flotante
+
+1. Abre **PedusCode** (barra lateral, Plan MAX).
+2. Pulsa **⧉ Flotante** arriba a la derecha (o escribe `/flotante`).
+3. Se abre una ventana aparte que **se queda siempre encima**, aunque cambies de programa. Puedes moverla y cambiar su tamaño. Para devolverla a la página, pulsa **Acoplar** o ciérrala.
+4. Prueba los comandos: `ls`, `cd src`, `cat index.html`, `tree`, `pedusfetch`, `history`. Pulsa **Tab** para autocompletar y **Ctrl+R** para buscar en el historial. Cambia el aspecto con `/tema` o el botón 🎨 (Dracula, Matrix, Ámbar, CRT…).
+
+> Funciona con ventana "siempre encima" en **Chrome y Edge** de ordenador. En Firefox y Safari se abre una ventana normal. Si no se abre nada, permite las ventanas emergentes para tu web.
+
+### 📒 PedusNotes: tu profe particular
+
+1. Pulsa **PedusNotes** en la barra lateral (debajo de PedusCode).
+2. **Nuevo cuaderno** → ponle un título (por ejemplo "Biología — Tema 3").
+3. **Añadir fuente**: sube un PDF o TXT, pega texto de tus apuntes, o pega la dirección de una página web.
+4. Elige una pestaña: **Tutor** (preguntas), **Resumen**, **Test**, **Tarjetas** o **Preguntas** (abiertas con nota).
+5. Arriba a la derecha ves cuántas acciones te quedan hoy (25 en el plan gratis; se reinician a las 00:00 UTC).
+
+> Los PDF escaneados (fotos) no tienen texto: copia y pega el texto a mano.
+
+### 🛡️ Moderación automática
+
+No tienes que hacer nada: viene activada. Funciona así:
+
+- Pregunta delicada → **aviso** al alumno.
+- Pregunta peligrosa (armas, drogas, hackeo...) → **se borra el mensaje** y suma puntos.
+- **3 puntos en 30 días** → la cuenta se suspende sola. El abuso de menores suspende al instante.
+- Si alguien habla de hacerse daño **no se le castiga**: se le muestran el **024** y la **Fundación ANAR (900 20 20 10)**.
+
+Como admin, abre **Admin → 🛡️ Moderación** para ver lo ocurrido, marcarlo como revisado y probar el filtro con cualquier frase. Si un baneo automático fue un error, quita la suspensión desde la lista de usuarios. Para desactivarlo todo: `MODERATION_ENABLED=false` en Render.
+
+### 👀 Vista previa del código
+
+Cuando la IA escribe código HTML, SVG, CSS o JavaScript, aparece el botón **Vista previa** encima del bloque. Se abre una ventana con la página funcionando, botones de ordenador/tablet/móvil, consola y descarga. El código se ejecuta aislado y no puede tocar la cuenta.
+
+### 📣 Avisos y actualizaciones
+
+1. **Admin → 📣 Avisos → + Nuevo**.
+2. Elige **Aviso** (cualquier admin) o **Actualización** (solo el owner).
+3. En una actualización escribe la versión (por ejemplo `3.0`) y añade **novedades**: emoji, título, texto y el botón "Probar" (abrir PedusNotes, PedusCode, un modelo, ajustes, un enlace…).
+4. Deja marcada la casilla **Publicar ya** y pulsa **Publicar**. Todos los usuarios lo verán al entrar; cada uno solo lo ve una vez.
+
+### 🔁 Proveedores de respaldo gratis (opcional)
+
+Si Groq, Mistral y NVIDIA se saturan, PedusGPT puede usar estos de reserva. Añade en Render solo los que quieras:
+
+| Proveedor | Cómo conseguir la clave | Variable en Render |
+|---|---|---|
+| **Google Gemini** | aistudio.google.com → **Get API key** → **Create API key** | `GEMINI_API_KEY` |
+| **Cloudflare Workers AI** | dash.cloudflare.com → **AI → Workers AI → Use REST API** → crea un token. El **Account ID** sale en la misma página | `CLOUDFLARE_API_TOKEN` y `CLOUDFLARE_ACCOUNT_ID` |
+| **OpenRouter** | openrouter.ai → **Keys → Create key** | `OPENROUTER_API_KEY` |
+| **GitHub Models** | github.com → **Settings → Developer settings → Fine-grained tokens** → permiso **Models: read** | `GITHUB_MODELS_TOKEN` |
+
+> No hace falta tarjeta en ninguno. Ojo: en el plan gratis de Gemini y en algunos modelos de OpenRouter tus mensajes pueden usarse para entrenar. Por eso solo se usan como último recurso.
+
 ## 13. Guía del administrador
 
 ### Los roles

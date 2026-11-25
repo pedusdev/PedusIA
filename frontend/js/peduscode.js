@@ -13,6 +13,21 @@
 
 const PedusCode = (() => {
   /* ------------------------------------------------------------------ */
+  /* Documento donde vive ahora la terminal: la página o la ventana       */
+  /* flotante (Picture-in-Picture). Todas las búsquedas de elementos      */
+  /* miran primero en la ventana flotante y, si no, en la página.         */
+  /* ------------------------------------------------------------------ */
+  const floatState = { win: null, mode: null, placeholder: null, observer: null };
+  const termWin = () => (floatState.win && !floatState.win.closed ? floatState.win : window);
+  const $ = (selector, root) => {
+    if (root) return root.querySelector(selector);
+    const doc = termWin().document;
+    return (doc !== document && doc.querySelector(selector)) || document.querySelector(selector);
+  };
+  /* requestAnimationFrame de la ventana visible (la página puede estar en segundo plano) */
+  const raf = (fn) => termWin().requestAnimationFrame(fn);
+
+  /* ------------------------------------------------------------------ */
   /* Límites (iguales o algo por debajo de los del backend)              */
   /* ------------------------------------------------------------------ */
   const LIMITS = {
@@ -154,6 +169,14 @@ const PedusCode = (() => {
     searchItem: null,
     reviewer: null,
     progress: 0,
+    statusWin: null,
+    termTheme: "pedus",
+    vcwd: "",
+    gitBranch: "",
+    booted: false,
+    sessionStart: Date.now(),
+    rsearch: null,
+    cursorTimer: null,
   };
 
   /* Preferencias guardadas (esfuerzo y búsqueda web) */
@@ -179,6 +202,9 @@ const PedusCode = (() => {
     { name: "web", aliases: ["internet", "search", "buscar"], desc: "term_cmd_web", run: (args) => webCmd(args) },
     { name: "uso", aliases: ["usage", "status"], desc: "term_cmd_uso", free: true, run: () => usageCmd() },
     { name: "limpiar", aliases: ["clear", "cls"], desc: "term_cmd_limpiar", free: true, run: () => clearScreen() },
+    { name: "flotante", aliases: ["float", "pip", "ventana", "window"], desc: "term_cmd_flotante", free: true, run: () => toggleFloating() },
+    { name: "tema", aliases: ["theme", "themes", "temas"], desc: "term_cmd_tema", free: true, run: (args) => themeCmd(args) },
+    { name: "shell", aliases: ["sh", "bash", "comandos"], desc: "term_cmd_shell", free: true, run: () => shHelp() },
     { name: "ayuda", aliases: ["help", "?"], desc: "term_cmd_ayuda", free: true, run: () => helpCmd() },
   ];
 
@@ -381,7 +407,7 @@ const PedusCode = (() => {
 
   function scrollDown(force = false) {
     const body = $("#term-body");
-    if (force || state.stick) requestAnimationFrame(() => { body.scrollTop = body.scrollHeight; });
+    if (force || state.stick) raf(() => { body.scrollTop = body.scrollHeight; });
   }
 
   function append(node) {
@@ -460,6 +486,7 @@ const PedusCode = (() => {
   }
 
   function printWelcome() {
+    printBoot();
     const box = el("div", "term-welcome");
     const banner = el("pre", "term-banner", BANNER);
     banner.setAttribute("aria-hidden", "true");
@@ -560,6 +587,9 @@ const PedusCode = (() => {
     $("#term-hint-left").textContent = state.running ? `${t("term_hint_running")} · ${t("term_hint")}` : `${t("term_hint")} · ${t("term_hint_effort")}`;
     renderUsage();
     renderControls();
+    renderPs1();
+    updateFloatButton();
+    if (isFloating()) floatState.win.document.title = `PedusCode — ${state.folderName || "terminal"}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -665,7 +695,8 @@ const PedusCode = (() => {
   function renderUsage() {
     const chipEl = $("#code-usage");
     const info = usage();
-    if (!info || !App.hasUltra) { chipEl.hidden = true; return; }
+    // Sin datos válidos (p. ej. respuesta incompleta del servidor) no se muestra el contador
+    if (!info || !App.hasUltra || (!info.unlimited && !Number.isFinite(Number(info.limit)))) { chipEl.hidden = true; return; }
     chipEl.hidden = false;
     chipEl.textContent = info.unlimited ? `∞ ${t("code_usage_unlimited")}` : t("code_usage_chip", { used: info.used, limit: info.limit });
     chipEl.classList.toggle("empty", !info.unlimited && info.remaining === 0);
@@ -683,8 +714,10 @@ const PedusCode = (() => {
     box.append(el("span", "term-spin", SPINNER[0]), el("span", "term-status-main"), el("span", "term-status-meta"), bar);
     state.progress = 0;
     box.hidden = false;
-    clearInterval(state.statusTimer);
-    state.statusTimer = setInterval(() => { state.spinner += 1; renderStatus(); }, 120);
+    if (state.statusWin) state.statusWin.clearInterval(state.statusTimer);
+    // El temporizador va en la ventana visible (en segundo plano los navegadores lo frenan)
+    state.statusWin = termWin();
+    state.statusTimer = state.statusWin.setInterval(() => { state.spinner += 1; renderStatus(); }, 120);
     renderStatus();
   }
 
@@ -720,8 +753,9 @@ const PedusCode = (() => {
   }
 
   function stopStatus() {
-    clearInterval(state.statusTimer);
+    try { (state.statusWin || window).clearInterval(state.statusTimer); } catch (_) { /* ventana ya cerrada */ }
     state.statusTimer = null;
+    state.statusWin = null;
     $("#term-status").hidden = true;
   }
 
@@ -803,7 +837,10 @@ const PedusCode = (() => {
   /* ------------------------------------------------------------------ */
   function focusInput() {
     const field = input();
-    if (!field.disabled && !$("#code-area").hidden) field.focus({ preventScroll: true });
+    if (!field.disabled && codeVisible()) {
+      field.focus({ preventScroll: true });
+      updateCursor();
+    }
   }
 
   function autoResize() {
@@ -838,7 +875,7 @@ const PedusCode = (() => {
     }
     field.value = state.history[state.historyIndex];
     autoResize();
-    requestAnimationFrame(() => field.setSelectionRange(field.value.length, field.value.length));
+    raf(() => { field.setSelectionRange(field.value.length, field.value.length); updateCursor(); });
     return true;
   }
 
@@ -906,6 +943,27 @@ const PedusCode = (() => {
       }
     }
 
+    // Ctrl+R: búsqueda inversa en el historial (como en bash)
+    if (event.key.toLowerCase() === "r" && event.ctrlKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      reverseSearch(field);
+      return;
+    }
+    if (state.rsearch && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      field.value = state.rsearch.query;
+      autoResize();
+      endReverseSearch();
+      return;
+    }
+    if (state.rsearch && event.key !== "Enter") endReverseSearch();
+    // Tab: autocompletar comandos de shell y rutas (nunca saca el foco de la terminal)
+    if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      if (field.value && !field.value.startsWith("/")) completeShell(field);
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       // Que este mismo Enter no elija la primera opción de un menú que abra la tarea
@@ -951,7 +1009,9 @@ const PedusCode = (() => {
     dismissChoice();
     pushHistory(text);
     state.stick = true;
+    state.rsearch = null;
     if (text.startsWith("/") || text === "?") runCommand(text);
+    else if (isShellInput(text)) runShell(text);
     else runTask(text);
     // Si se abrió un menú de opciones, el foco se queda en él (flechas y Enter)
     if (!state.choice) focusInput();
@@ -977,7 +1037,8 @@ const PedusCode = (() => {
     if (!fsSupported()) { printLine(`⚠ ${t("code_fs_unsupported")}`, "c-yellow"); return false; }
     let handle;
     try {
-      handle = await window.showDirectoryPicker({ id: "peduscode", mode: "readwrite" });
+      // Desde la ventana flotante hay que usar SU selector (el clic del usuario ocurrió allí)
+      handle = await termWin().showDirectoryPicker({ id: "peduscode", mode: "readwrite" });
     } catch (error) {
       if (error && error.name === "AbortError") { printLine(t("term_pick_cancelled"), "c-dim"); return false; }
       printError(t("code_folder_error"));
@@ -1004,7 +1065,9 @@ const PedusCode = (() => {
     updateChrome();
     const item = printItem(t("term_folder_opened", { folder: handle.name }), "accent");
     const sub = addSub(item, t("code_scanning"), "c-dim");
+    state.vcwd = "";
     const ok = await rescan({ quiet: true });
+    detectGitBranch();
     if (ok) {
       sub.textContent = folderStatsText();
       sub.parentElement.classList.remove("c-dim");
@@ -1058,6 +1121,8 @@ const PedusCode = (() => {
   }
 
   function clearFolder() {
+    state.vcwd = "";
+    state.gitBranch = "";
     state.dirHandle = null;
     state.folderName = "";
     state.zipMode = false;
@@ -2004,6 +2069,588 @@ const PedusCode = (() => {
   }
 
   /* ------------------------------------------------------------------ */
+  /* Ventana flotante real (Document Picture-in-Picture)                 */
+  /* La terminal se mueve a una ventana del sistema que queda SIEMPRE    */
+  /* encima de las demás. Si el navegador no lo soporta, se abre una     */
+  /* ventana emergente normal. Al cerrarla, la terminal vuelve a su sitio.*/
+  /* ------------------------------------------------------------------ */
+  const pipSupported = () => typeof window.documentPictureInPicture === "object" && window.isSecureContext;
+
+  function isFloating() {
+    return !!(floatState.win && !floatState.win.closed);
+  }
+
+  /** PedusCode visible: en la página o en la ventana flotante */
+  function codeVisible() {
+    return isFloating() || !document.querySelector("#code-area").hidden;
+  }
+
+  /** Copia hojas de estilo y atributos del <html> (tema, idioma, dirección) a la ventana flotante */
+  function mirrorDocument(target) {
+    const head = target.head;
+    Array.from(document.querySelectorAll('link[rel="stylesheet"], style')).forEach((node) => {
+      const copy = node.cloneNode(true);
+      if (copy.tagName === "LINK") copy.href = node.href;
+      head.appendChild(copy);
+    });
+    const sync = () => {
+      Array.from(document.documentElement.attributes).forEach((attr) => {
+        if (attr.name !== "style") target.documentElement.setAttribute(attr.name, attr.value);
+      });
+      target.documentElement.style.cssText = document.documentElement.style.cssText;
+    };
+    sync();
+    floatState.observer = new MutationObserver(sync);
+    floatState.observer.observe(document.documentElement, { attributes: true });
+  }
+
+  function floatingPlaceholder() {
+    if (floatState.placeholder) return floatState.placeholder;
+    const box = el("div", "term-floating-note");
+    box.append(
+      el("div", "term-floating-icon", "⧉"),
+      el("strong", "term-floating-title", t("term_float_active_title")),
+      el("p", "term-floating-text", t("term_float_active_text")),
+    );
+    const row = el("div", "term-floating-actions");
+    const focusBtn = el("button", "btn btn-secondary btn-sm", t("term_float_focus"));
+    focusBtn.type = "button";
+    focusBtn.addEventListener("click", () => { if (isFloating()) floatState.win.focus(); });
+    const backBtn = el("button", "btn btn-primary btn-sm", t("term_float_back"));
+    backBtn.type = "button";
+    backBtn.addEventListener("click", () => closeFloating());
+    row.append(focusBtn, backBtn);
+    box.appendChild(row);
+    floatState.placeholder = box;
+    return box;
+  }
+
+  function updateFloatButton() {
+    const button = $("#term-float-btn");
+    if (!button) return;
+    const floating = isFloating();
+    button.classList.toggle("active", floating);
+    button.setAttribute("aria-pressed", floating ? "true" : "false");
+    button.title = floating ? t("term_float_back") : t("term_float_open");
+    const label = button.querySelector(".term-float-label");
+    if (label) label.textContent = floating ? t("term_float_dock") : t("term_float_short");
+  }
+
+  /** Teclas dentro de la ventana flotante (allí no llegan los atajos de la página) */
+  function onFloatingKeydown(event) {
+    if (typeof event.key !== "string") return;
+    if (event.key === "Escape") {
+      if (handleEscape()) event.preventDefault();
+      return;
+    }
+    if (state.choice || event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return;
+    const active = floatState.win.document.activeElement;
+    if (active && (active.matches("input, textarea, select") || active.isContentEditable)) return;
+    focusInput();
+  }
+
+  async function openFloating() {
+    if (isFloating()) { floatState.win.focus(); return true; }
+    const term = document.querySelector("#code-area .term-window");
+    if (!term) return false;
+    const width = Math.min(860, Math.max(480, Math.round(window.innerWidth * 0.55)));
+    const height = Math.min(640, Math.max(360, Math.round(window.innerHeight * 0.7)));
+    let win = null;
+    let mode = "pip";
+    try {
+      if (pipSupported()) {
+        win = await window.documentPictureInPicture.requestWindow({ width, height });
+      } else {
+        mode = "popup";
+        const left = Math.max(0, (window.screenX || 0) + window.outerWidth - width - 40);
+        const top = Math.max(0, (window.screenY || 0) + 80);
+        win = window.open("", "pedus-terminal", `popup=yes,width=${width},height=${height},left=${left},top=${top}`);
+        if (win) {
+          win.document.open();
+          win.document.write('<!doctype html><html><head><meta charset="utf-8"><title>PedusCode</title></head><body></body></html>');
+          win.document.close();
+        }
+      }
+    } catch (_) {
+      win = null;
+    }
+    if (!win) {
+      printError(t("term_float_failed"), t("term_float_failed_hint"));
+      return false;
+    }
+    floatState.win = win;
+    floatState.mode = mode;
+    win.document.title = `PedusCode — ${state.folderName || "terminal"}`;
+    mirrorDocument(win.document);
+    win.document.body.className = "pip-body code-area";
+    win.document.body.appendChild(term);
+    $("#code-area").appendChild(floatingPlaceholder());
+    win.document.addEventListener("keydown", onFloatingKeydown);
+    win.addEventListener("pagehide", restoreFloating, { once: true });
+    if (mode === "popup") win.addEventListener("beforeunload", restoreFloating, { once: true });
+    updateFloatButton();
+    updateChrome();
+    scrollDown(true);
+    setTimeout(focusInput, 80);
+    if (mode === "popup") printLine(`ℹ ${t("term_float_popup_note")}`, "c-dim");
+    return true;
+  }
+
+  /** Devuelve la terminal a la página (lo llama el cierre de la ventana flotante) */
+  function restoreFloating() {
+    const win = floatState.win;
+    if (!win) return;
+    const term = win.document.querySelector(".term-window");
+    floatState.win = null;
+    floatState.mode = null;
+    if (floatState.observer) { floatState.observer.disconnect(); floatState.observer = null; }
+    if (floatState.placeholder) floatState.placeholder.remove();
+    if (term) document.querySelector("#code-area").appendChild(term);
+    updateFloatButton();
+    updateChrome();
+    scrollDown(true);
+    setTimeout(focusInput, 60);
+  }
+
+  function closeFloating() {
+    if (!isFloating()) return;
+    const win = floatState.win;
+    restoreFloating();
+    try { win.close(); } catch (_) { /* ya cerrada */ }
+  }
+
+  function toggleFloating() {
+    if (isFloating()) closeFloating();
+    else openFloating();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Temas de la terminal                                                */
+  /* ------------------------------------------------------------------ */
+  const TERM_THEMES = ["pedus", "dracula", "matrix", "amber", "crt"];
+  const STORE_THEME = "pedus_term_theme";
+
+  function applyTermTheme(name, { announce = false } = {}) {
+    const theme = TERM_THEMES.includes(name) ? name : "pedus";
+    state.termTheme = theme;
+    const term = $(".term-window");
+    if (term) {
+      TERM_THEMES.forEach((item) => term.classList.toggle(`term-theme-${item}`, item === theme));
+    }
+    try { localStorage.setItem(STORE_THEME, theme); } catch (_) { /* sin almacenamiento */ }
+    if (announce) printLine(`🎨 ${t("term_theme_set", { theme: t(`term_theme_${theme}`) })}`, "c-green");
+  }
+
+  function themeCmd(args) {
+    const wanted = String(args || "").trim().toLowerCase();
+    if (!wanted) {
+      const item = printItem(t("term_theme_title"), "accent", "🎨");
+      const row = el("div", "term-chips");
+      TERM_THEMES.forEach((name) => {
+        row.appendChild(chip(`${name === state.termTheme ? "● " : ""}${t(`term_theme_${name}`)}`, () => applyTermTheme(name, { announce: true })));
+      });
+      item.subs.appendChild(row);
+      return;
+    }
+    const aliases = { dark: "pedus", oscuro: "pedus", default: "pedus", verde: "matrix", green: "matrix", ambar: "amber", ámbar: "amber", retro: "crt" };
+    const name = aliases[wanted] || wanted;
+    if (!TERM_THEMES.includes(name)) { printLine(t("term_theme_unknown", { list: TERM_THEMES.join(", ") }), "c-yellow"); return; }
+    applyTermTheme(name, { announce: true });
+  }
+
+  function cycleTheme() {
+    const index = TERM_THEMES.indexOf(state.termTheme);
+    applyTermTheme(TERM_THEMES[(index + 1) % TERM_THEMES.length], { announce: true });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Prompt realista y cursor de bloque                                  */
+  /* ------------------------------------------------------------------ */
+  function shellUser() {
+    const name = (App.profile && (App.profile.display_name || "").split(/\s+/)[0]) || "user";
+    return slug(name).slice(0, 16) || "user";
+  }
+
+  function shellPath() {
+    const base = cwdLabel();
+    if (!state.vcwd) return base;
+    return `${base}/${state.vcwd}`;
+  }
+
+  function renderPs1(container) {
+    const box = container || $("#term-ps1");
+    if (!box) return;
+    box.innerHTML = "";
+    box.append(
+      el("span", "ps1-user", shellUser()),
+      el("span", "ps1-at", "@"),
+      el("span", "ps1-host", "pedusgpt"),
+      el("span", "ps1-sep", " "),
+      el("span", "ps1-path", shellPath()),
+    );
+    if (state.gitBranch) box.append(el("span", "ps1-git", ` (${state.gitBranch})`));
+    box.append(el("span", "ps1-dollar", " $"));
+  }
+
+  /** Cursor de bloque parpadeante: un "espejo" del texto marca dónde está el cursor */
+  function updateCursor() {
+    const field = input();
+    const mirror = $("#term-input-mirror");
+    if (!field || !mirror) return;
+    const doc = field.ownerDocument;
+    const focused = doc.activeElement === field && doc.hasFocus();
+    mirror.hidden = field.disabled;
+    mirror.innerHTML = "";
+    const pos = field.selectionEnd ?? field.value.length;
+    const value = field.value;
+    mirror.appendChild(doc.createTextNode(value.slice(0, pos)));
+    const under = value.charAt(pos);
+    const cursor = el("span", `term-block-cursor${focused ? "" : " idle"}`, under && under !== "\n" ? under : "\u00a0");
+    mirror.appendChild(cursor);
+    if (under === "\n") mirror.appendChild(doc.createTextNode(value.slice(pos)));
+    mirror.scrollTop = field.scrollTop;
+    // Mientras se escribe, el cursor no parpadea (como en una terminal de verdad)
+    cursor.classList.add("typing");
+    clearTimeout(state.cursorTimer);
+    state.cursorTimer = setTimeout(() => cursor.classList.remove("typing"), 600);
+  }
+
+  /** Branch de git de la carpeta abierta (lee .git/HEAD; solo lectura) */
+  async function detectGitBranch() {
+    state.gitBranch = "";
+    if (!state.dirHandle) { renderPs1(); return; }
+    try {
+      const gitDir = await state.dirHandle.getDirectoryHandle(".git");
+      const head = await (await (await gitDir.getFileHandle("HEAD")).getFile()).text();
+      const match = head.match(/ref:\s*refs\/heads\/(.+)/);
+      state.gitBranch = match ? match[1].trim().slice(0, 40) : head.trim().slice(0, 7);
+    } catch (_) {
+      state.gitBranch = "";
+    }
+    renderPs1();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Mini shell de solo lectura (ls, cd, cat, tree, pedusfetch...)        */
+  /* Nunca toca el disco: lee la copia de la carpeta que ya se escaneó.   */
+  /* ------------------------------------------------------------------ */
+  const SHELL_COMMANDS = ["ls", "ll", "cd", "pwd", "cat", "head", "tree", "whoami", "echo", "date", "history", "clear",
+    "pedusfetch", "neofetch", "uname", "sudo", "exit", "theme", "man", "help", "hostname", "uptime"];
+  const SHELL_WRITE = ["rm", "mv", "cp", "touch", "mkdir", "rmdir", "chmod", "chown", "nano", "vim", "vi", "git", "npm", "pip", "python", "node"];
+
+  function isShellInput(text) {
+    const first = text.split(/\s+/)[0];
+    if (!first || first !== first.toLowerCase()) return false;
+    if (SHELL_COMMANDS.includes(first) || SHELL_WRITE.includes(first)) {
+      // "echo" y "date" pueden empezar una frase: solo cuenta si parece un comando corto
+      const words = text.trim().split(/\s+/).length;
+      if (["date", "man", "help", "theme", "exit", "history", "clear", "pwd", "whoami", "uptime", "hostname"].includes(first)) return words <= 2;
+      return words <= 6 || first === "echo";
+    }
+    return false;
+  }
+
+  function printShellEcho(text) {
+    state.pristine = false;
+    const row = el("div", "term-shell-echo");
+    const ps1 = el("span", "term-ps1-inline");
+    renderPs1(ps1);
+    row.append(ps1, el("span", "term-shell-cmd", ` ${text}`));
+    return append(row);
+  }
+
+  function vfsFiles() {
+    return state.scan ? state.scan.tree.map((entry) => entry.path) : [];
+  }
+
+  function normalizeVPath(raw) {
+    const parts = [];
+    const start = raw.startsWith("/") || raw.startsWith("~") ? [] : (state.vcwd ? state.vcwd.split("/") : []);
+    [...start, ...raw.replace(/^~\/?/, "").replace(/^\//, "").split("/")].forEach((part) => {
+      if (!part || part === ".") return;
+      if (part === "..") parts.pop();
+      else parts.push(part);
+    });
+    return parts.join("/");
+  }
+
+  /** Contenido de un directorio virtual: { dirs:Set, files:[{name,size}] } o null si no existe */
+  function vfsList(dir) {
+    const prefix = dir ? `${dir}/` : "";
+    const dirs = new Set();
+    const files = [];
+    let exists = !dir;
+    (state.scan ? state.scan.tree : []).forEach((entry) => {
+      if (!entry.path.startsWith(prefix)) return;
+      exists = true;
+      const rest = entry.path.slice(prefix.length);
+      const slash = rest.indexOf("/");
+      if (slash === -1) files.push({ name: rest, size: entry.size });
+      else dirs.add(rest.slice(0, slash));
+    });
+    return exists ? { dirs, files } : null;
+  }
+
+  function vfsIsDir(path) {
+    if (!path) return true;
+    return vfsFiles().some((file) => file.startsWith(`${path}/`));
+  }
+
+  function needFolder() {
+    if (state.scan) return false;
+    printLine(state.zipMode ? t("term_sh_zip_empty") : t("term_sh_no_folder"), "c-dim");
+    return true;
+  }
+
+  function shLs(args) {
+    if (needFolder()) return;
+    const flags = args.filter((a) => a.startsWith("-")).join("");
+    const target = normalizeVPath(args.find((a) => !a.startsWith("-")) || ".");
+    const listing = vfsList(target);
+    if (!listing) { printLine(`ls: ${target}: ${t("term_sh_not_found")}`, "c-red"); return; }
+    const long = flags.includes("l");
+    const box = el("div", long ? "term-ls term-ls-long" : "term-ls");
+    const dirs = [...listing.dirs].sort();
+    const files = listing.files.sort((a, b) => a.name.localeCompare(b.name));
+    if (long) {
+      dirs.forEach((name) => {
+        const row = el("div", "term-ls-row");
+        row.append(el("span", "c-dim", "drwxr-xr-x"), el("span", "term-ls-size", "-"), el("span", "term-ls-dir", `${name}/`));
+        box.appendChild(row);
+      });
+      files.forEach((file) => {
+        const row = el("div", "term-ls-row");
+        row.append(el("span", "c-dim", "-rw-r--r--"), el("span", "term-ls-size", formatBytes(file.size)), el("span", "term-ls-file", file.name));
+        box.appendChild(row);
+      });
+    } else {
+      dirs.forEach((name) => box.appendChild(el("span", "term-ls-dir", `${name}/`)));
+      files.forEach((file) => box.appendChild(el("span", "term-ls-file", file.name)));
+    }
+    if (!dirs.length && !files.length) box.appendChild(el("span", "c-dim", t("term_sh_empty_dir")));
+    append(box);
+  }
+
+  function shCd(args) {
+    if (needFolder()) return;
+    const raw = args[0] || "~";
+    const target = raw === "~" || raw === "/" ? "" : normalizeVPath(raw);
+    if (!vfsIsDir(target)) { printLine(`cd: ${raw}: ${t("term_sh_not_dir")}`, "c-red"); return; }
+    state.vcwd = target;
+    renderPs1();
+  }
+
+  function shCat(args, headOnly = false) {
+    if (needFolder()) return;
+    const name = args.find((a) => !a.startsWith("-"));
+    if (!name) { printLine(`${headOnly ? "head" : "cat"}: ${t("term_sh_missing_file")}`, "c-yellow"); return; }
+    const path = normalizeVPath(name);
+    if (vfsIsDir(path) && path) { printLine(`cat: ${name}: ${t("term_sh_is_dir")}`, "c-red"); return; }
+    if (!vfsFiles().includes(path)) { printLine(`cat: ${name}: ${t("term_sh_not_found")}`, "c-red"); return; }
+    const content = state.snapshot.get(path);
+    if (typeof content !== "string") { printLine(`cat: ${name}: ${t("term_sh_not_readable")}`, "c-yellow"); return; }
+    const lines = normalizeNewlines(content).split("\n");
+    const max = headOnly ? 15 : 400;
+    const pre = el("pre", "term-cat");
+    lines.slice(0, max).forEach((line, index) => {
+      const row = el("div", "term-cat-row");
+      row.append(el("span", "term-cat-n", String(index + 1)), el("span", "term-cat-text", line || " "));
+      pre.appendChild(row);
+    });
+    append(pre);
+    if (lines.length > max) printLine(t("term_sh_more_lines", { n: lines.length - max }), "c-dim");
+  }
+
+  function shTree(args) {
+    if (needFolder()) return;
+    const root = normalizeVPath(args[0] || ".");
+    const lines = [];
+    const walk = (dir, prefix, depth) => {
+      const listing = vfsList(dir);
+      if (!listing || depth > 4) return;
+      const entries = [...[...listing.dirs].sort().map((n) => ({ n, d: true })), ...listing.files.sort((a, b) => a.name.localeCompare(b.name)).map((f) => ({ n: f.name, d: false }))];
+      entries.forEach((entry, index) => {
+        if (lines.length > 200) return;
+        const last = index === entries.length - 1;
+        lines.push({ text: `${prefix}${last ? "└── " : "├── "}${entry.n}${entry.d ? "/" : ""}`, dir: entry.d });
+        if (entry.d) walk(dir ? `${dir}/${entry.n}` : entry.n, `${prefix}${last ? "    " : "│   "}`, depth + 1);
+      });
+    };
+    const pre = el("pre", "term-tree-ascii");
+    pre.appendChild(el("div", "term-ls-dir", root ? `${root}/` : "."));
+    walk(root, "", 0);
+    lines.forEach((line) => pre.appendChild(el("div", line.dir ? "term-ls-dir" : "", line.text)));
+    append(pre);
+  }
+
+  function shFetch() {
+    const logo = [
+      "    ____  ______ ",
+      "   / __ \\/ ____/ ",
+      "  / /_/ / / __   ",
+      " / ____/ /_/ /   ",
+      "/_/    \\____/    ",
+    ];
+    const plan = App.profile ? t(`role_${App.profile.role}`) : "—";
+    const info = [
+      [`${shellUser()}@pedusgpt`, ""],
+      ["─".repeat(18), ""],
+      ["OS", "PedusGPT OS 3.0 (web)"],
+      ["Shell", "pedus-sh 2.0"],
+      ["Terminal", isFloating() ? (floatState.mode === "pip" ? "Picture-in-Picture" : "popup") : "inline"],
+      [t("term_sh_fetch_theme"), t(`term_theme_${state.termTheme}`)],
+      [t("term_sh_fetch_plan"), plan],
+      [t("effort_title"), t(`effort_${state.effort}`)],
+      ["🌐", state.web && webAvailable() ? t("term_web_on_short") : t("term_web_off_short")],
+      [t("term_sh_fetch_folder"), state.folderName || (state.zipMode ? t("term_zip_mode") : "—")],
+      [t("term_sh_fetch_files"), state.scan ? String(state.scan.stats.files) : "0"],
+    ];
+    const box = el("div", "term-fetch");
+    box.appendChild(el("pre", "term-fetch-logo", logo.join("\n")));
+    const list = el("div", "term-fetch-info");
+    info.forEach(([key, value], index) => {
+      const row = el("div", "term-fetch-row");
+      if (index === 0) row.appendChild(el("strong", "term-fetch-title", key));
+      else if (!value) row.appendChild(el("span", "c-dim", key));
+      else row.append(el("span", "term-fetch-key", `${key}: `), el("span", "", value));
+      list.appendChild(row);
+    });
+    const colors = el("div", "term-fetch-colors");
+    for (let i = 0; i < 8; i += 1) colors.appendChild(el("i", `tc${i}`));
+    list.appendChild(colors);
+    box.appendChild(list);
+    append(box);
+  }
+
+  function shHelp() {
+    const item = printItem(t("term_sh_help_title"), "accent", "$");
+    const table = el("div", "term-help");
+    [
+      ["ls [-l] [ruta]", "term_sh_help_ls"], ["cd <carpeta>", "term_sh_help_cd"], ["cat · head <archivo>", "term_sh_help_cat"],
+      ["tree", "term_sh_help_tree"], ["pwd · whoami · date · uname", "term_sh_help_info"], ["history · clear", "term_sh_help_hist"],
+      ["pedusfetch", "term_sh_help_fetch"], ["theme [nombre]", "term_sh_help_theme"], ["exit", "term_sh_help_exit"],
+    ].forEach(([name, desc]) => {
+      const row = el("div", "term-help-row");
+      row.append(el("span", "term-help-name", name), el("span", "term-help-desc", t(desc)));
+      table.appendChild(row);
+    });
+    item.subs.appendChild(table);
+    addSub(item, t("term_sh_help_keys"), "c-dim");
+  }
+
+  function runShell(text) {
+    printShellEcho(text);
+    const [cmd, ...args] = text.trim().split(/\s+/);
+    if (SHELL_WRITE.includes(cmd)) { printLine(`${cmd}: ${t("term_sh_readonly")}`, "c-yellow"); return; }
+    switch (cmd) {
+      case "ls": shLs(args); break;
+      case "ll": shLs(["-l", ...args]); break;
+      case "cd": shCd(args); break;
+      case "pwd": printLine(`/home/${shellUser()}/${(state.folderName || "").replace(/^\/+/, "")}${state.vcwd ? `/${state.vcwd}` : ""}`.replace(/\/+$/, "") || "/"); break;
+      case "cat": shCat(args); break;
+      case "head": shCat(args, true); break;
+      case "tree": shTree(args); break;
+      case "whoami": printLine(shellUser()); break;
+      case "hostname": printLine("pedusgpt"); break;
+      case "echo": printLine(text.trim().slice(5).replace(/^["']|["']$/g, "")); break;
+      case "date": printLine(new Date().toString()); break;
+      case "uptime": printLine(`up ${formatSeconds((Date.now() - state.sessionStart) / 1000)}, 1 user, load average: 0.42, 0.37, 0.31`); break;
+      case "uname": printLine(args.includes("-a") ? `PedusGPT pedusgpt 3.0.0-pedus #1 SMP ${new Date().getFullYear()} web x86_64 GNU/Linux` : "PedusGPT"); break;
+      case "history": state.history.slice(-30).forEach((line, index) => printLine(`${String(index + 1).padStart(4, " ")}  ${line}`, "c-dim")); break;
+      case "clear": clearScreen(); break;
+      case "pedusfetch": case "neofetch": shFetch(); break;
+      case "sudo": printLine(t("term_sh_sudo", { user: shellUser() }), "c-red"); break;
+      case "theme": themeCmd(args.join(" ")); break;
+      case "exit":
+        if (isFloating()) closeFloating();
+        else printLine("logout", "c-dim");
+        break;
+      case "man": case "help": shHelp(); break;
+      default: printLine(t("term_unknown_cmd", { cmd }), "c-red");
+    }
+  }
+
+  /** Tab: completa comandos y rutas como bash (dos opciones o más: las muestra) */
+  function completeShell(field) {
+    const value = field.value;
+    const parts = value.split(/\s+/);
+    if (parts.length <= 1) {
+      const matches = SHELL_COMMANDS.filter((cmd) => cmd.startsWith(parts[0]));
+      if (matches.length === 1) field.value = `${matches[0]} `;
+      else if (matches.length > 1) printLine(matches.join("  "), "c-dim");
+      return;
+    }
+    if (!state.scan) return;
+    const partial = parts[parts.length - 1];
+    const slash = partial.lastIndexOf("/");
+    const dirPart = slash >= 0 ? partial.slice(0, slash) : "";
+    const namePart = slash >= 0 ? partial.slice(slash + 1) : partial;
+    const listing = vfsList(normalizeVPath(dirPart || "."));
+    if (!listing) return;
+    const options = [...[...listing.dirs].map((d) => `${d}/`), ...listing.files.map((f) => f.name)].filter((n) => n.startsWith(namePart));
+    if (!options.length) return;
+    let completion = options[0];
+    if (options.length > 1) {
+      // Prefijo común (como bash) y lista de opciones
+      completion = options.reduce((acc, item) => { let i = 0; while (i < acc.length && acc[i] === item[i]) i += 1; return acc.slice(0, i); });
+      printLine(options.slice(0, 40).join("  "), "c-dim");
+    }
+    parts[parts.length - 1] = (dirPart ? `${dirPart}/` : "") + completion;
+    field.value = parts.join(" ");
+    autoResize();
+  }
+
+  /** Ctrl+R: busca hacia atrás en el historial lo escrito en el cuadro */
+  function reverseSearch(field) {
+    if (!state.rsearch) state.rsearch = { query: field.value, index: state.history.length };
+    const { query } = state.rsearch;
+    for (let i = state.rsearch.index - 1; i >= 0; i -= 1) {
+      if (!query || state.history[i].toLowerCase().includes(query.toLowerCase())) {
+        state.rsearch.index = i;
+        field.value = state.history[i];
+        autoResize();
+        $("#term-hint-left").textContent = `(reverse-i-search)\`${query}': ${state.history[i]}`;
+        return;
+      }
+    }
+    $("#term-hint-left").textContent = `(failed reverse-i-search)\`${query}'`;
+  }
+
+  function endReverseSearch() {
+    if (!state.rsearch) return;
+    state.rsearch = null;
+    updateChrome();
+  }
+
+  /** Líneas de arranque del "sistema" (solo la primera vez en cada sesión) */
+  function printBoot() {
+    if (state.booted) return;
+    state.booted = true;
+    const box = el("div", "term-boot");
+    const tty = `ttys00${Math.floor(Math.random() * 9) + 1}`;
+    const last = new Date(Date.now() - 3600 * 1000 * (2 + Math.random() * 20));
+    const lines = [
+      [t("term_boot_login", { date: last.toString().split(" GMT")[0], tty }), "c-dim"],
+      ["[  OK  ] " + t("term_boot_1"), "ok"],
+      ["[  OK  ] " + t("term_boot_2"), "ok"],
+      ["[  OK  ] " + t("term_boot_3"), "ok"],
+      ["[  OK  ] " + t("term_boot_4"), "ok"],
+      [t("term_boot_ready"), "c-dim"],
+    ];
+    lines.forEach(([text, cls], index) => {
+      const line = el("div", `term-boot-line ${cls}`);
+      if (cls === "ok") {
+        line.append(el("span", "c-dim", "["), el("span", "c-green", "  OK  "), el("span", "c-dim", "] "), el("span", "", text.slice(9)));
+      } else {
+        line.textContent = text;
+      }
+      line.style.animationDelay = `${index * 0.11}s`;
+      box.appendChild(line);
+    });
+    output().appendChild(box);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Navegación y ciclo de vida                                          */
   /* ------------------------------------------------------------------ */
   function showSection() {
@@ -2050,7 +2697,8 @@ const PedusCode = (() => {
 
   /** Esc fuera del cuadro de texto (lo llama el gestor global de atajos) */
   function handleEscape() {
-    if ($("#code-area").hidden) return false;
+    if (!codeVisible()) return false;
+    if (state.rsearch) { endReverseSearch(); return true; }
     if (state.choice) { state.choice.finish(state.choice.count - 1); return true; }
     if (!$("#term-suggest").hidden) { hideSuggest(); return true; }
     return requestCancel();
@@ -2105,7 +2753,27 @@ const PedusCode = (() => {
       state.suggestIndex = 0;
       updateSuggest();
     });
-    field.addEventListener("blur", () => setTimeout(hideSuggest, 120));
+    field.addEventListener("blur", () => { setTimeout(hideSuggest, 120); updateCursor(); });
+    // Cursor de bloque: se recoloca con cada cambio de texto o de selección
+    ["keyup", "click", "focus", "select", "scroll"].forEach((name) => field.addEventListener(name, updateCursor));
+    field.addEventListener("input", updateCursor);
+    const floatBtn = $("#term-float-btn");
+    if (floatBtn) floatBtn.addEventListener("click", () => toggleFloating());
+    const themeBtn = $("#term-theme-btn");
+    if (themeBtn) themeBtn.addEventListener("click", () => { cycleTheme(); focusInput(); });
+    // Semáforo: rojo = cerrar la ventana flotante · verde = abrirla
+    const lights = $(".term-lights");
+    if (lights) {
+      lights.addEventListener("click", (event) => {
+        const index = Array.from(lights.children).indexOf(event.target);
+        if (index === 0 && isFloating()) closeFloating();
+        else if (index === 2) toggleFloating();
+        else if (index === 1) clearScreen();
+      });
+    }
+    let savedTheme = "pedus";
+    try { savedTheme = localStorage.getItem(STORE_THEME) || "pedus"; } catch (_) { /* sin almacenamiento */ }
+    applyTermTheme(savedTheme);
     $("#term-web").addEventListener("click", () => {
       setWeb(!state.web);
       focusInput();
@@ -2125,7 +2793,7 @@ const PedusCode = (() => {
     // Clic en una zona vacía: volver al cuadro de texto (sin romper la selección de texto)
     body.addEventListener("click", (event) => {
       if (event.target.closest("button, a, textarea, input, .term-choice, .term-diff")) return;
-      const selection = window.getSelection();
+      const selection = body.ownerDocument.defaultView.getSelection();
       if (selection && String(selection).length) return;
       if (state.choice) state.choice.box.focus({ preventScroll: true });
       else focusInput();
@@ -2136,7 +2804,7 @@ const PedusCode = (() => {
 
     // Escribir en cualquier parte de PedusCode lleva el texto a la terminal
     document.addEventListener("keydown", (event) => {
-      if ($("#code-area").hidden || Modal.stack.length || state.choice) return;
+      if (isFloating() || document.querySelector("#code-area").hidden || Modal.stack.length || state.choice) return;
       if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return;
       const active = document.activeElement;
       if (active && (active.matches("input, textarea, select") || active.isContentEditable)) return;
@@ -2164,6 +2832,7 @@ const PedusCode = (() => {
 
   /** Al cerrar sesión: dejar la terminal como nueva */
   function reset() {
+    closeFloating();
     if (state.controller) state.controller.abort();
     stopStatus();
     dismissChoice();
@@ -2182,7 +2851,7 @@ const PedusCode = (() => {
   }
 
   return {
-    init, open, reset, renderAccess, handleEscape,
+    init, open, reset, renderAccess, handleEscape, openFloating, closeFloating, isFloating,
     safePath, diffLines, isSecretFile,
     get running() { return state.running; },
   };

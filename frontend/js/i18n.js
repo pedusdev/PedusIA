@@ -3449,7 +3449,8 @@ const I18n = {
 /** Función global de traducción con interpolación {variable} */
 function t(key, vars = {}) {
   const dict = TRANSLATIONS[I18n.current] || TRANSLATIONS.es;
-  let text = dict[key] ?? TRANSLATIONS.es[key] ?? key;
+  // Si falta una clave: inglés para los idiomas no hispanos y, por último, español
+  let text = dict[key] ?? (I18n.current !== "es" && I18n.current !== "ca" ? TRANSLATIONS.en[key] : undefined) ?? TRANSLATIONS.es[key] ?? key;
   for (const [name, value] of Object.entries(vars)) {
     text = text.split(`{${name}}`).join(String(value));
   }
