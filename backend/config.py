@@ -122,6 +122,15 @@ def _with_backups(chain: list[str], backups: list[str]) -> list[str]:
     return list(chain) + [model for model in backups if model not in chain]
 
 
+def _nvidia_chain(name: str, default: str) -> list[str]:
+    """
+    Cadena SOLO con modelos de NVIDIA NIM (para los Labs). Si en Render se pone otro proveedor
+    por error, se ignora; si no queda ninguno, se usa la cadena por defecto.
+    """
+    chain = [model for model in _env_chain(name, default) if model.startswith("nvidia:")]
+    return chain or [model for model in _env_list(name, default) if model.startswith("nvidia:")]
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int(_env(name, str(default)))
@@ -216,29 +225,49 @@ class Settings:
         "GROQ_MODEL_ROUTER", "openai/gpt-oss-20b,mistral:ministral-8b-latest,qwen/qwen3.8-27b"
     )
     # --- Modelos Labs (SOLO admin y owner): modelos de prueba mucho más potentes en NVIDIA NIM ---
-    # Necesitan NVIDIA_API_KEY (puedes poner varias: NVIDIA_API_KEY_2...). Si NVIDIA falla o no
-    # hay clave, usan de respaldo los mejores modelos de Mistral y Groq.
+    # Funcionan ÚNICAMENTE con NVIDIA NIM (nunca con Groq, Mistral ni los respaldos): si NVIDIA no
+    # responde, se prueba otro modelo de NVIDIA. Sin NVIDIA_API_KEY no aparecen en el selector.
+    # Puedes poner varias claves (NVIDIA_API_KEY_2...) para repartir el límite por minuto.
     LABS_ENABLED = _env("LABS_ENABLED", "true").lower() != "false"
     # PedusGPT 3 Preview: el más inteligente (Kimi K3.1 Pro, Nemotron 3 Ultra 550B, Mistral Large 4 1T)
-    MODEL_CHAIN_LABS = _env_chain(
+    MODEL_CHAIN_LABS = _nvidia_chain(
         "MODEL_CHAIN_LABS",
         "nvidia:moonshotai/kimi-k3.1-pro,nvidia:nvidia/nemotron-3-ultra-550b-a55b,"
-        "nvidia:mistralai/mistral-large-4-1t-a52b,nvidia:z-ai/glm-5.3-flash,mistral:mistral-large-4,"
-        "openai/gpt-oss-120b",
+        "nvidia:mistralai/mistral-large-4-1t-a52b,nvidia:z-ai/glm-5.3-flash,nvidia:minimaxai/minimax-m3.1-flash",
     )
     # PedusGPT 3 Reasoning Preview: piensa a fondo antes de responder (mates, ciencias, lógica)
-    MODEL_CHAIN_LABS_REASON = _env_chain(
+    MODEL_CHAIN_LABS_REASON = _nvidia_chain(
         "MODEL_CHAIN_LABS_REASON",
         "nvidia:nvidia/nemotron-3-ultra-550b-a55b,nvidia:stepfun-ai/step-5-preview,"
-        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:mistralai/mistral-large-4-1t-a52b,mistral:mistral-large-4,"
-        "openai/gpt-oss-120b",
+        "nvidia:moonshotai/kimi-k3.1-pro,nvidia:mistralai/mistral-large-4-1t-a52b,nvidia:z-ai/glm-5.3-flash",
     )
     # PedusGPT 3 Flash Preview: casi tan listo y mucho más rápido
-    MODEL_CHAIN_LABS_FLASH = _env_chain(
+    MODEL_CHAIN_LABS_FLASH = _nvidia_chain(
         "MODEL_CHAIN_LABS_FLASH",
         "nvidia:minimaxai/minimax-m3.1-flash,nvidia:z-ai/glm-5.3-flash,"
-        "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b,mistral:mistral-medium-latest,openai/gpt-oss-120b",
+        "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b,nvidia:moonshotai/kimi-k3.1-pro",
     )
+    # Labs con imágenes: solo modelos de NVIDIA con visión
+    MODEL_CHAIN_VISION_LABS = _nvidia_chain(
+        "MODEL_CHAIN_VISION_LABS",
+        "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia:moonshotai/kimi-k3.1-pro,nvidia:google/gemma-3-12b-it",
+    )
+    # Revisor de UltraMAX en los Labs (modelos rápidos de NVIDIA)
+    MODEL_CHAIN_REVIEW_LABS = _nvidia_chain(
+        "MODEL_CHAIN_REVIEW_LABS",
+        "nvidia:minimaxai/minimax-m3.1-flash,nvidia:z-ai/glm-5.3-flash,nvidia:mistralai/mistral-large-4-1t-a52b",
+    )
+
+    # --- UltraMAX: tiempos máximos por fase (los modelos gigantes de NVIDIA pueden quedarse en cola) ---
+    # Borrador: al pasar este tiempo se sigue con lo que haya (borrador o razonamiento)
+    ULTRAMAX_DRAFT_SECONDS = max(30, _env_int("ULTRAMAX_DRAFT_SECONDS", 150))
+    # Revisión: si tarda más, se sigue sin ella
+    ULTRAMAX_REVIEW_SECONDS = max(15, _env_int("ULTRAMAX_REVIEW_SECONDS", 60))
+    # Segundos sin recibir nada de NVIDIA antes de probar el siguiente modelo (en Ultra y UltraMAX)
+    ULTRAMAX_NVIDIA_WAIT = max(15, _env_int("ULTRAMAX_NVIDIA_WAIT", 35))
+    # Razonamiento de Kimi en los esfuerzos profundos: "high" (recomendado) o "max" (tarda minutos)
+    KIMI_DEEP_EFFORT = _env("KIMI_DEEP_EFFORT", "high").lower() if _env("KIMI_DEEP_EFFORT", "high").lower() in (
+        "low", "high", "max") else "high"
 
     # Respuestas UltraMAX al día para MAX/admin (el owner no tiene límite)
     ULTRAMAX_DAILY_LIMIT = _env_int("ULTRAMAX_DAILY_LIMIT", 10)

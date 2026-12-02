@@ -46,6 +46,7 @@ from services.groq_service import (
     MODEL_CATALOG,
     ULTRA_MODEL,
     GroqError,
+    base_model,
     groq_service,
     model_allowed,
     reasoning_chain,
@@ -257,22 +258,81 @@ def chains_for(model_key: str, effort_key: str | None) -> dict:
       text   -> cadena normal (o la de razonamiento/profunda según el esfuerzo)
       vision -> modelos con visión (los más potentes para Ultra, UltraMAX y Labs)
       deep   -> cadena de UltraMAX (borrador y respuesta final)
+      review -> revisor de UltraMAX
+    Los Labs usan SOLO modelos de NVIDIA NIM en todas las fases.
     """
     info = MODEL_CATALOG[model_key]
     cfg = EFFORTS.get(effort_key) if effort_key else None
     labs = info["tier"] == "labs"
     if labs:
-        text = info["chain"]  # los Labs ya son lo más potente: siempre su propia cadena
-    elif cfg:
+        return {
+            "text": info["chain"],  # los Labs ya son lo más potente: siempre su propia cadena
+            "vision": settings.MODEL_CHAIN_VISION_LABS,
+            "deep": info["chain"],
+            "review": settings.MODEL_CHAIN_REVIEW_LABS,
+        }
+    if cfg:
         text = settings.MODEL_CHAIN_DEEP if cfg["deep"] else reasoning_chain(info["chain"], info["tier"])
     else:
         text = info["chain"]
-    strong = labs or bool(cfg and cfg["deep"])
+    strong = bool(cfg and cfg["deep"])
     return {
         "text": text,
         "vision": settings.MODEL_CHAIN_VISION_DEEP if strong else settings.MODEL_CHAIN_VISION,
-        "deep": info["chain"] if labs else settings.MODEL_CHAIN_DEEP,
+        "deep": settings.MODEL_CHAIN_DEEP,
+        "review": settings.MODEL_CHAIN_REVIEW,
     }
+
+
+async def stream_with_fallback(
+    messages: list[dict],
+    chain: list[str],
+    *,
+    require_content: bool = True,
+    **kwargs,
+) -> AsyncIterator[dict]:
+    """
+    Igual que groq_service.stream_events, pero más resistente:
+    - Si un modelo se corta DESPUÉS de empezar a pensar pero ANTES de escribir la respuesta
+      (típico de los modelos gigantes de NVIDIA), se sigue con el siguiente de la cadena en vez de fallar.
+    - Con require_content, si un modelo termina sin escribir nada (gastó todos los tokens pensando),
+      también se prueba el siguiente.
+    Emite {"type": "switch"} al cambiar de modelo a mitad.
+    """
+    remaining = list(chain)
+    last_error: GroqError | None = None
+    while remaining:
+        current: str | None = None
+        wrote = False
+        stream = groq_service.stream_events(messages, remaining, **kwargs)
+        try:
+            async for event in stream:
+                if event["type"] == "model":
+                    current = event["id"]
+                elif event["type"] == "content" and event.get("text"):
+                    wrote = True
+                yield event
+            if wrote or not require_content:
+                return
+            last_error = GroqError(502, "empty_answer", f"{current} no escribió la respuesta",
+                                   "La IA no llegó a escribir la respuesta. Intenta de nuevo.")
+            logger.warning("%s terminó sin escribir la respuesta. Probando el siguiente modelo.", current)
+        except GroqError as error:
+            if wrote or current is None:
+                raise
+            last_error = error
+            logger.warning("%s se cortó antes de responder (%s). Probando el siguiente modelo.",
+                           current, error.message[:160])
+        finally:
+            await stream.aclose()
+        # Quitar de la cadena el modelo que falló (y los anteriores, que ya se probaron)
+        index = next((i for i, model in enumerate(remaining) if base_model(model) == current), None)
+        if index is None:
+            break
+        remaining = remaining[index + 1:]
+        if remaining:
+            yield {"type": "switch"}
+    raise last_error or GroqError(500, "no_models", "Ningún modelo disponible")
 
 
 async def single_pass(
@@ -293,6 +353,8 @@ async def single_pass(
         level, tokens, show, deep = info.get("reasoning_effort"), settings.MAX_TOKENS, False, model_deep
     if info["tier"] == "labs" and not cfg:
         tokens = max(settings.MAX_TOKENS, 8192)
+    # En los esfuerzos profundos y los Labs no se espera eternamente a un modelo de NVIDIA en cola
+    read_timeout = settings.ULTRAMAX_NVIDIA_WAIT if (deep or info["tier"] == "labs") else None
 
     def with_addendum(messages: list[dict]) -> list[dict]:
         if effort_key == "ultra":
@@ -302,9 +364,9 @@ async def single_pass(
     if vision_messages:
         emitted = False
         try:
-            async for event in groq_service.stream_events(
+            async for event in stream_with_fallback(
                 with_addendum(vision_messages), chains["vision"],
-                effort=level, show_reasoning=show, max_tokens=tokens, deep=deep,
+                effort=level, show_reasoning=show, max_tokens=tokens, deep=deep, read_timeout=read_timeout,
             ):
                 if event["type"] in ("content", "reasoning"):
                     emitted = True
@@ -317,8 +379,9 @@ async def single_pass(
             if on_vision_fail is not None:
                 text_messages = on_vision_fail()
             yield {"type": "vision_failed"}
-    async for event in groq_service.stream_events(
-        with_addendum(text_messages), chains["text"], effort=level, show_reasoning=show, max_tokens=tokens, deep=deep
+    async for event in stream_with_fallback(
+        with_addendum(text_messages), chains["text"], effort=level, show_reasoning=show, max_tokens=tokens,
+        deep=deep, read_timeout=read_timeout,
     ):
         yield event
 
@@ -333,22 +396,24 @@ async def ultramax_pass(
     """
     UltraMAX en tres fases. El borrador y la revisión se muestran dentro del bloque
     de pensamiento (como razonamiento); solo la fase final es la respuesta.
+
+    Diseñado para no fallar nunca por un solo modelo:
+    - Borrador: si un modelo se corta, se prueba el siguiente; si tarda demasiado
+      (ULTRAMAX_DRAFT_SECONDS), se sigue con lo que haya escrito o pensado.
+    - Revisión: opcional; si falla o tarda más de ULTRAMAX_REVIEW_SECONDS, se sigue sin ella.
+    - Final: el modelo ya tiene borrador y revisión, así que responde sin volver a pensar
+      (mucho más rápido) y, si uno falla antes de escribir, se prueba el siguiente.
     """
     cfg = EFFORTS["ultramax"]
     chains = chains_for(model_key, "ultramax")
+    nvidia_wait = settings.ULTRAMAX_NVIDIA_WAIT
     last_user = clean_text(history[-1].get("content") if history else "", 6000) or "(archivo adjunto)"
 
     # Fase 1: borrador (con las imágenes si las hay)
     yield {"type": "phase", "phase": "draft"}
     draft_parts: list[str] = []
-
-    async def draft_stream(messages: list[dict], chain: list[str]):
-        async for event in groq_service.stream_events(
-            [*messages, {"role": "system", "content": ULTRAMAX_DRAFT}], chain,
-            effort=cfg["level"], show_reasoning=True, max_tokens=cfg["tokens"], deep=True,
-        ):
-            yield event
-
+    thought_parts: list[str] = []
+    draft_started = time.monotonic()
     sources = []
     if vision_messages:
         sources.append((vision_messages, chains["vision"]))
@@ -357,22 +422,42 @@ async def ultramax_pass(
         if index and vision_messages and on_vision_fail is not None:
             messages = on_vision_fail()
             text_messages = messages
+        stream = stream_with_fallback(
+            [*messages, {"role": "system", "content": ULTRAMAX_DRAFT}], chain, require_content=False,
+            effort=cfg["level"], show_reasoning=True, max_tokens=cfg["tokens"], deep=True, read_timeout=nvidia_wait,
+        )
         try:
-            async for event in draft_stream(messages, chain):
+            async for event in stream:
                 if event["type"] == "content":
                     draft_parts.append(event["text"])
                     yield {"type": "reasoning", "text": event["text"]}
+                elif event["type"] == "reasoning":
+                    thought_parts.append(event["text"])
+                    yield event
+                elif event["type"] == "switch":
+                    yield {"type": "reasoning", "text": "\n\n"}
                 else:
                     yield event
+                if time.monotonic() - draft_started > settings.ULTRAMAX_DRAFT_SECONDS:
+                    logger.info("Borrador de UltraMAX cortado por tiempo (%ss).", settings.ULTRAMAX_DRAFT_SECONDS)
+                    break
             break
         except GroqError as error:
-            if draft_parts or index == len(sources) - 1:
+            if draft_parts or thought_parts:
+                logger.warning("Borrador de UltraMAX incompleto (%s). Se sigue con lo que hay.", error.message[:160])
+                break
+            if index == len(sources) - 1:
                 raise
             logger.warning("Visión no disponible en UltraMAX (%s). Usando solo texto.", error.message)
             yield {"type": "vision_failed"}
+        finally:
+            await stream.aclose()
     draft = "".join(draft_parts).strip()
+    if not draft:
+        # El modelo solo llegó a pensar: su razonamiento sirve como borrador
+        draft = "".join(thought_parts).strip()[-10000:]
 
-    # Fase 2: revisión crítica con otro modelo (si falla, se sigue sin revisión)
+    # Fase 2: revisión crítica con otro modelo (si falla o tarda demasiado, se sigue sin revisión)
     yield {"type": "phase", "phase": "review"}
     review_parts: list[str] = []
     review_messages = [
@@ -382,22 +467,29 @@ async def ultramax_pass(
             f"PETICIÓN DEL ESTUDIANTE:\n{last_user}\n\nBORRADOR:\n{draft[:14000] or '(vacío)'}"
         )},
     ]
+    review_started = time.monotonic()
+    stream = stream_with_fallback(
+        review_messages, chains["review"], effort="medium", show_reasoning=False, max_tokens=3072,
+        read_timeout=nvidia_wait, max_wait=10,
+    )
     try:
-        async for event in groq_service.stream_events(
-            review_messages, settings.MODEL_CHAIN_REVIEW, effort="high", show_reasoning=True, max_tokens=4096,
-        ):
+        async for event in stream:
             if event["type"] == "content":
                 review_parts.append(event["text"])
                 yield {"type": "reasoning", "text": event["text"]}
-            elif event["type"] == "reasoning":
-                continue  # el razonamiento del revisor no aporta: solo se muestra su revisión
-            else:
+            elif event["type"] in ("alive", "waiting"):
                 yield event
+            if time.monotonic() - review_started > settings.ULTRAMAX_REVIEW_SECONDS:
+                logger.info("Revisión de UltraMAX cortada por tiempo (%ss).", settings.ULTRAMAX_REVIEW_SECONDS)
+                break
     except GroqError as error:
         logger.warning("Revisión de UltraMAX no disponible: %s", error.message)
+    finally:
+        await stream.aclose()
     review = "".join(review_parts).strip() or "(sin revisión disponible: repasa tú mismo el borrador)"
 
-    # Fase 3: respuesta final (con las imágenes si un modelo con visión pudo verlas)
+    # Fase 3: respuesta final (con las imágenes si un modelo con visión pudo verlas).
+    # Ya está todo pensado: se pide poco razonamiento para que empiece a escribir enseguida.
     yield {"type": "phase", "phase": "final"}
     final_note = {"role": "system", "content": ULTRAMAX_FINAL.format(draft=draft[:12000] or "(vacío)",
                                                                       review=review[:6000])}
@@ -408,10 +500,11 @@ async def ultramax_pass(
     for index, (messages, chain) in enumerate(final_sources):
         emitted = False
         try:
-            async for event in groq_service.stream_events(
-                messages, chain, effort="medium", show_reasoning=True, max_tokens=cfg["tokens"],
+            async for event in stream_with_fallback(
+                messages, chain, effort="low", show_reasoning=False, max_tokens=cfg["tokens"],
+                read_timeout=nvidia_wait,
             ):
-                if event["type"] in ("content", "reasoning"):
+                if event["type"] == "content":
                     emitted = True
                 yield event
             return
@@ -758,6 +851,11 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
                     yield sse({"type": "waiting", "seconds": event["seconds"]})
                 elif kind == "vision_failed":
                     yield sse({"type": "vision_failed"})
+                elif kind == "switch":
+                    # Un modelo se cortó y sigue el siguiente: separar su razonamiento
+                    if not parts and reasoning_parts:
+                        reasoning_parts.append("\n\n")
+                        yield sse({"type": "reasoning", "content": "\n\n"})
                 elif kind == "alive":
                     # El modelo está razonando en silencio: mantener viva la conexión
                     if time.monotonic() - last_ping > 3:
@@ -776,8 +874,12 @@ async def chat_stream(body: ChatRequest, user: CurrentUser = Depends(get_current
             if not parts:
                 await refund_all()
             message_id = await save_assistant() if parts else None
+            friendly = error.friendly
+            if MODEL_CATALOG[body.model]["tier"] == "labs" and not parts:
+                friendly = ("Los modelos Labs funcionan solo con NVIDIA NIM y ahora mismo no responden. "
+                            "Prueba otro modelo Labs o inténtalo de nuevo en un minuto.")
             yield sse({"type": "error", "code": "ai_error", "status": error.status_code,
-                       "message": error.friendly, "message_id": message_id})
+                       "message": friendly, "message_id": message_id})
         except Exception:  # noqa: BLE001 - nunca enviar errores crudos al usuario
             logger.exception("Error inesperado en el streaming")
             if not parts:

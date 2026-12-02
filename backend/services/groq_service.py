@@ -19,6 +19,7 @@ Comunicación con los proveedores de IA: Groq (principal), Mistral y NVIDIA NIM
 - Ajuste automático de max_tokens al límite de tokens por minuto de la cuenta.
 """
 import asyncio
+from contextlib import aclosing
 import json
 import logging
 import re
@@ -280,7 +281,8 @@ def model_allowed(model_key: str, is_admin: bool) -> bool:
     if not info:
         return False
     if info.get("admin_only"):
-        return is_admin and settings.LABS_ENABLED
+        # Los Labs funcionan SOLO con NVIDIA NIM: sin clave de NVIDIA no se muestran
+        return is_admin and settings.LABS_ENABLED and bool(settings.NVIDIA_API_KEYS)
     return True
 
 
@@ -297,7 +299,7 @@ REASONING_FALLBACK = {
     "basic": "openai/gpt-oss-20b",
     "pro": "openai/gpt-oss-120b",
     "ultra": "openai/gpt-oss-120b",
-    "labs": "openai/gpt-oss-120b",
+    "labs": "nvidia:moonshotai/kimi-k3.1-pro",  # los Labs nunca usan modelos de Groq
 }
 
 # Niveles de esfuerzo del modo pensar.
@@ -678,7 +680,7 @@ def _nvidia_payload(
         "max_tokens": max_tokens,
     }
     if "kimi" in low:
-        payload["reasoning_effort"] = "max" if deep else ("high" if thinks else "low")
+        payload["reasoning_effort"] = settings.KIMI_DEEP_EFFORT if deep else ("high" if thinks else "low")
     elif "mistral-large" in low or "mistral-medium" in low:
         if thinks:
             payload["reasoning_effort"] = "high"
@@ -740,9 +742,9 @@ class GroqService:
         return key_pool.expand(chain)
 
     @staticmethod
-    def _timeout_for(provider: Provider) -> httpx.Timeout:
+    def _timeout_for(provider: Provider, read_timeout: float | None = None) -> httpx.Timeout:
         if provider.name == "nvidia":
-            return httpx.Timeout(float(settings.NVIDIA_TIMEOUT), connect=10.0)
+            return httpx.Timeout(float(read_timeout or settings.NVIDIA_TIMEOUT), connect=10.0)
         return httpx.Timeout(180.0, connect=10.0)
 
     @staticmethod
@@ -772,13 +774,15 @@ class GroqService:
     # ------------------------------------------------------------------ #
     # Streaming con razonamiento separado
     # ------------------------------------------------------------------ #
-    async def _stream_single(self, payload: dict, provider: Provider | None = None) -> AsyncIterator[tuple[str, str]]:
+    async def _stream_single(
+        self, payload: dict, provider: Provider | None = None, read_timeout: float | None = None,
+    ) -> AsyncIterator[tuple[str, str]]:
         """Emite tuplas (tipo, texto) con tipo 'content' o 'reasoning'."""
         provider = provider or get_provider("groq")
         splitter = ThinkSplitter()
         async with self.client.stream(
             "POST", f"{provider.base_url}/chat/completions", headers=provider.headers, json=payload,
-            timeout=self._timeout_for(provider),
+            timeout=self._timeout_for(provider, read_timeout),
         ) as response:
             if response.status_code != 200:
                 raise await self._error_from_response(response)
@@ -834,9 +838,11 @@ class GroqService:
         max_tokens: int | None = None,
         deep: bool = False,
         max_wait: float | None = None,
+        read_timeout: float | None = None,
     ) -> AsyncIterator[dict]:
         """
-        Streaming probando la cadena de modelos. Emite diccionarios:
+        Streaming probando la cadena de modelos. read_timeout: segundos máximos sin recibir nada de
+        NVIDIA (los modelos gigantes a veces se quedan en cola; así se pasa antes al siguiente). Emite diccionarios:
           {"type": "reasoning", "text": ...}   razonamiento (solo si show_reasoning)
           {"type": "content", "text": ...}     respuesta
           {"type": "alive"}                    el modelo piensa en silencio (mantener la conexión)
@@ -874,12 +880,14 @@ class GroqService:
                     started = False
                     try:
                         yield {"type": "model", "id": base_model(model_ref), "provider": provider.name}
-                        async for kind, text in self._stream_single(payload, provider):
-                            started = True
-                            if kind == "reasoning":
-                                yield {"type": "reasoning", "text": text} if show_reasoning else {"type": "alive"}
-                            else:
-                                yield {"type": "content", "text": text}
+                        # aclosing: si quien consume corta el streaming (p. ej. por tiempo), la conexión se cierra ya
+                        async with aclosing(self._stream_single(payload, provider, read_timeout)) as single:
+                            async for kind, text in single:
+                                started = True
+                                if kind == "reasoning":
+                                    yield {"type": "reasoning", "text": text} if show_reasoning else {"type": "alive"}
+                                else:
+                                    yield {"type": "content", "text": text}
                         return
                     except GroqError as error:
                         if started:

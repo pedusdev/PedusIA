@@ -343,7 +343,7 @@ Debajo del prompt hay un selector de **esfuerzo** (también con `Shift + Tab` o 
 
 ## 🧪 Modelos Labs (solo admin y owner)
 
-Categoría de prueba en el selector de modelos, visible solo para administradores. Usan los modelos más potentes de NVIDIA (con respaldo en Mistral y Groq):
+Categoría de prueba en el selector de modelos, visible solo para administradores. Usan **únicamente NVIDIA NIM** (nunca Groq, Mistral ni los respaldos): si un modelo de NVIDIA falla, se prueba otro de NVIDIA. También las imágenes y el revisor de UltraMAX usan solo NVIDIA.
 
 | Modelo | Primer modelo de la cadena | Ideal para |
 |---|---|---|
@@ -351,7 +351,17 @@ Categoría de prueba en el selector de modelos, visible solo para administradore
 | 🔬 **PedusGPT 3 Reasoning** | Nemotron 3 Ultra | Razonamiento profundo |
 | ✨ **PedusGPT 3 Flash** | MiniMax M3.1 Flash | Rapidez con gran calidad |
 
-Necesitan `NVIDIA_API_KEY`. Si un usuario normal intenta usarlos, el servidor responde `403 labs_only`.
+Necesitan `NVIDIA_API_KEY`. Si un usuario normal intenta usarlos, el servidor responde `403 labs_only`. Sin `NVIDIA_API_KEY` no aparecen en el selector. Si en Render pones un modelo de otro proveedor en `MODEL_CHAIN_LABS*`, se ignora.
+
+### UltraMAX resistente a cortes
+
+UltraMAX hace tres fases (borrador → revisión → respuesta final). Ahora ningún modelo puede tumbarlo:
+
+- Si un modelo de NVIDIA se queda en cola más de `ULTRAMAX_NVIDIA_WAIT` segundos (35) o se corta mientras piensa, se pasa **al siguiente de la cadena** en lugar de dar error.
+- El borrador tiene un tiempo máximo (`ULTRAMAX_DRAFT_SECONDS`, 150 s): al pasarlo se sigue con lo escrito o pensado hasta entonces.
+- La revisión es opcional y tiene su propio límite (`ULTRAMAX_REVIEW_SECONDS`, 60 s).
+- La respuesta final ya no vuelve a razonar (tiene el borrador y la revisión), así que empieza a escribir enseguida.
+- Kimi razona en modo `high` en Ultra/UltraMAX (`KIMI_DEEP_EFFORT`; `max` es más lento y provocaba cortes).
 
 ---
 
